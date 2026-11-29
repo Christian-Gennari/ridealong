@@ -73,7 +73,6 @@ const activateTab = () => {
 
 // An agent that was killed can't say goodbye, so sessions must keep checking in.
 const closeTab = async (target) => {
-  if (!target) return;
   const cdp = (route, init) => fetch(`http://127.0.0.1:${CDP_PORT}/json/${route}`, { signal: AbortSignal.timeout(1000), ...init });
   try {
     // Closing the last tab would quit Brave for everyone.
@@ -82,11 +81,15 @@ const closeTab = async (target) => {
     await cdp(`close/${target}`);
   } catch { /* Brave is down, and the tab with it */ }
 };
+// One at a time, so closeTab can see when it is down to the last one.
+const closeTabs = async (targets) => {
+  for (const target of targets) await closeTab(target);
+};
 const dropSession = (id, { closeItsTab = false } = {}) => {
   const session = sessions.get(id);
   if (!session) return;
-  if (closeItsTab) closeTab(session.target);
   sessions.delete(id);
+  if (closeItsTab) closeTabs([...new Set([session.target, ...session.tabs ?? []])].filter(Boolean));
   state.turns = state.turns.filter((t) => t.session !== id);
 };
 let shownSessions = "";
@@ -385,8 +388,11 @@ const api = {
     json(res, 200, {});
   },
   "POST /api/session/beat": async (req, res) => {
-    const current = sessions.get((await readBody(req)).id);
+    const { id, tabs } = await readBody(req);
+    const current = sessions.get(id);
     if (current) current.seen = Date.now();
+    // Every tab it owns, popups too: all of them close if the agent dies.
+    if (current && Array.isArray(tabs)) current.tabs = tabs.filter((t) => typeof t === "string" && /^[A-Z0-9]+$/i.test(t)).slice(0, 100);
     json(res, current ? 200 : 404, {});
   },
   "POST /api/activity": async (req, res) => {
