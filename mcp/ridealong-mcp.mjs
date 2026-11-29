@@ -165,7 +165,7 @@ const register = () => (session ??= viewer("/api/session", { body: { agent: AGEN
 const heartbeat = async () => {
   const id = sessionId;
   try {
-    await viewer("/api/session/beat", { body: { id } });
+    await viewer("/api/session/beat", { body: { id, tabs: [...ownTargets] } });
   } catch (e) {
     // A release ended the session on purpose while this beat was on its way.
     if (e.message !== "viewer: 404" || !id || id !== sessionId) return;

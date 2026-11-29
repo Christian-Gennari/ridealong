@@ -344,3 +344,21 @@ test("Control holds only the session on screen, and follows the human's tab", as
   await a.call("/api/session/end", { id: two });
   await a.call("/api/session/end", { id: one });
 });
+
+test("a killed agent leaves none of its tabs behind", async () => {
+  const [main, popup, other] = ["A", "B", "C"].map((c) => c.repeat(32));
+  const closed = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) closed.push(req.url.split("/").pop());
+    res.end(JSON.stringify(req.url === "/json/list" ? [main, popup, other].map((id) => ({ id, type: "page" })) : {}));
+  });
+  await new Promise((resolve) => cdp.listen(16291, "127.0.0.1", resolve));
+  const b = api(await start(16290, { CDP_PORT: "16291" }));
+  const id = await b.join("Claude");
+  await b.call("/api/session/target", { id, target: main });
+  await b.call("/api/session/beat", { id, tabs: [main, popup] });
+  // No more beats: the viewer gives up on it after 35 seconds.
+  await new Promise((resolve) => setTimeout(resolve, 41000));
+  cdp.close();
+  assert.deepEqual(closed, [main, popup]);
+});
