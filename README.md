@@ -158,6 +158,50 @@ Brave runs in a container, so it sees only one folder of yours, `~/ridealong-fil
 
 `localhost` in this browser is the container, not your machine. Agents reach your machine at `host.docker.internal` instead, for example `http://host.docker.internal:3000`, and they're told so when they connect. With Docker Desktop that reaches anything running on your computer. On Linux, the server must listen on all addresses, not only `127.0.0.1`; otherwise use `ridealong up --host-network`, which lets Brave share the server's network, so you give up the network isolation. `--host-network` only exists on Linux, because Docker Desktop's host network is its VM's.
 
+## Linux desktop and host takeover
+
+Container mode is not limited to Brave: Ridealong includes a native Linux
+desktop driver (`ridealong-desktop`) and `desktop_*` tools so agents can work
+with native apps alongside the browser. `desktop_snapshot`/`desktop_screenshot`
+read windows and the accessibility tree; `desktop_click`, `desktop_type`,
+`desktop_key`, `desktop_launch`, `desktop_actions`, `desktop_windows` and the
+rest act through X11 or Wayland portals with AT-SPI2 fallback. Tutor mode
+(`desktop_explain`/`desktop_annotate`) adds click-through annotations without
+touching input, and `desktop_handover` waits for the human.
+
+Host takeover mode runs directly on your Linux desktop (no Docker) with
+`ridealong host install|start|stop|status|enable|disable|uninstall`. It uses a
+systemd user service, per-session systemd slices with `cgroup.kill` cleanup,
+physical input detection and a double-Esc panic switch. The viewer starts in
+watch mode with strict policy, pauses agents on real human input, and requires
+an explicit hand back. See [`docs/host-linux.md`](docs/host-linux.md).
+
+The click-through overlay and guardrails apply to both modes: annotation
+surfaces ignore mouse input, overlays are hidden from agent captures,
+consequential actions pause for approval under standard/careful/strict tiers,
+and site rules protect the browser. Steering (`POST /api/steer` and
+`ridealong_steer`) lets you redirect an agent mid-task, and voice status,
+push-to-talk/captions and the push notification path are built in.
+
+Host-mode architecture for the other platforms is documented in
+[`docs/host-macos.md`](docs/host-macos.md) (ScreenCaptureKit, AXUIElement,
+CoreGraphics event tagging, launchd, Screen Recording/Accessibility/Input
+Monitoring permissions) and [`docs/host-windows.md`](docs/host-windows.md)
+(WGC/DXGI, SendInput `dwExtraInfo` tagging, UI Automation, layered
+click-through overlay, Job Objects and UAC elevation limits).
+
+## Skills, routines and memory
+
+Persistent local workflows live in Markdown and JSON under the profile
+(container) or XDG paths (host): reusable `SKILL.md` skills, scheduled routines
+with cron/interval schedules, missed-run policies, approvals and Needs you
+entries, and plain Markdown memory notes. Agents read skills as MCP resources
+(`ridealong://skill/<id>`) and manage them with `ridealong_skill_*`,
+`ridealong_routine_*` and `ridealong_memory_*` tools; the viewer has a
+**Skills** panel tab to create, inspect, edit and delete them. See
+[`docs/skills.md`](docs/skills.md) and
+[`docs/agent-instructions.md`](docs/agent-instructions.md).
+
 ## How it works
 
 One container runs Xvfb, a bare window manager, Brave, x11vnc and the viewer, with a small supervisor that brings back whatever stops. If Brave freezes, the viewer offers to restart it. Brave's profile lives in `~/.ridealong-browser` on the server, so logins survive updates.

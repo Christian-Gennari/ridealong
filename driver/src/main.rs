@@ -5,12 +5,14 @@ mod evdev;
 mod init;
 mod input;
 mod keeper;
+pub mod macos;
 mod overlay;
 mod panic;
 mod rpc;
 mod session;
 mod uinput;
 mod wayland;
+pub mod windows;
 mod x11;
 
 use std::env;
@@ -19,17 +21,17 @@ use std::process;
 
 const TOP_USAGE: &str = "Usage:
   ridealong-desktop init [--registry-sock <path>] [--stop-timeout-ms <ms>] -- <cmd> [args...]
-  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland] [--host-mode] [--evdev-monitor]
+  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland|macos|windows] [--host-mode] [--evdev-monitor]
   ridealong-desktop keeper --slice <unit> --watch-sock <path> [--cgroup-path <path>] [--grace-ms <ms>] [--systemctl-bin <path>]
   ridealong-desktop --help";
 
 const SERVE_USAGE: &str = "Usage:
-  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland] [--host-mode] [--evdev-monitor]
+  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland|macos|windows] [--host-mode] [--evdev-monitor]
 
 Options:
   --socket <path>     Unix socket path (default /tmp/ridealong/desktop.sock).
   --display <display> X11 display (default $DISPLAY or :99).
-  --backend <name>    Backend selection: auto, x11 or wayland (default auto).
+  --backend <name>    Backend selection: auto, x11, wayland, macos or windows (default auto).
   --host-mode         Enable host takeover mode defaults and physical input monitoring.
   --evdev-monitor     Monitor physical /dev/input/event* devices for human activity.
   --help              Show this help text.";
@@ -235,9 +237,14 @@ fn parse_serve_args(args: &[String]) -> Result<ParsedAction, String> {
         i += 1;
     }
 
-    if backend != "auto" && backend != "x11" && backend != "wayland" {
+    if backend != "auto"
+        && backend != "x11"
+        && backend != "wayland"
+        && backend != "macos"
+        && backend != "windows"
+    {
         return Err(format!(
-            "invalid --backend value '{backend}' (expected auto, x11 or wayland)"
+            "invalid --backend value '{backend}' (expected auto, x11, wayland, macos or windows)"
         ));
     }
 

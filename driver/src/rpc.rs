@@ -281,10 +281,27 @@ fn perform_releases(
     (released_keys, released_buttons)
 }
 
+fn platform_backend_mismatch(backend: &str) -> String {
+    let current_os = std::env::consts::OS;
+    let current_arch = std::env::consts::ARCH;
+    let target_os = if backend == "macos" { "macos" } else { "windows" };
+    if current_os != target_os {
+        format!(
+            "platform mismatch: backend '{backend}' is not available on {current_os}/{current_arch} (capability unavailable); select --backend auto, x11 or wayland on this host"
+        )
+    } else {
+        format!(
+            "platform mismatch: backend '{backend}' native serve loop is not enabled in this host build (capability unavailable); select --backend auto, x11 or wayland"
+        )
+    }
+}
+
 pub fn run(options: ServeOptions) -> Result<i32, String> {
     let env = wayland::current_env();
     let backend = match options.backend.as_str() {
         "auto" | "x11" => "x11".to_string(),
+        "macos" => return Err(platform_backend_mismatch("macos")),
+        "windows" => return Err(platform_backend_mismatch("windows")),
         "wayland" => {
             if !wayland::display_available(&env) {
                 return Err(
@@ -311,7 +328,7 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         }
         other => {
             return Err(format!(
-                "unsupported backend '{other}' (expected 'auto', 'x11' or 'wayland')"
+                "unsupported backend '{other}' (expected 'auto', 'x11', 'wayland', 'macos' or 'windows')"
             ))
         }
     };
@@ -1011,6 +1028,22 @@ fn opt_i32_array(
     }
 }
 
+fn platform_capabilities_json() -> Value {
+    match std::env::consts::OS {
+        "macos" => crate::macos::platform_capabilities(),
+        "windows" => crate::windows::platform_capabilities(),
+        _ => json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "containment": "systemd_user_slice_cgroup_kill",
+            "limitations": [
+                "Linux containment requires a systemd user session and cgroup v2 for cgroup.kill; --unsafe-no-systemd degrades to process groups without cgroup.kill.",
+                "Wayland capture and input require xdg-desktop-portal ScreenCast and RemoteDesktop."
+            ]
+        }),
+    }
+}
+
 fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
     let (width, height, xtest, xshm, xshape) = {
         let mut x11 = lock_x11(shared);
@@ -1025,6 +1058,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
     let atspi_available = atspi::is_available();
     let audio_status = audio::AudioStatus::probe();
     let status = shared.panic.snapshot();
+    let platform_capabilities = platform_capabilities_json();
     Ok(json!({
         "backend": shared.backend,
         "display": shared.display,
@@ -1042,7 +1076,9 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "panicActive": status.get("panicActive").cloned().unwrap_or(Value::Bool(false)),
         "inputMonitor": lock_input_monitor(shared),
         "compositor": shared.compositor,
-        "keeper": true
+        "keeper": true,
+        "platform_capabilities": platform_capabilities,
+        "platformCapabilities": platform_capabilities_json(),
     }))
 }
 

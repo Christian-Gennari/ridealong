@@ -319,6 +319,215 @@ $("rule-form").addEventListener("submit", (e) => {
   $("rule-host").value = "";
 });
 
+// Skills, routines and memory management.
+const apiGet = async (pathname) => {
+  const res = await fetch(pathname, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+};
+const apiPut = (pathname, body) => fetch(pathname, {
+  method: "PUT",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body ?? {}),
+});
+const apiDelete = (pathname) => fetch(pathname, { method: "DELETE" });
+const skillData = { skills: [], routines: [], notes: [] };
+let editingSkill = null;
+
+const setSkillsStatus = (text) => { $("skills-status").textContent = text || ""; };
+const emptyRow = (text) => el("li", "empty-row", text);
+
+const resetSkillForm = () => {
+  editingSkill = null;
+  $("skill-id").value = "";
+  $("skill-name").value = "";
+  $("skill-content").value = "";
+  $("skill-save").textContent = "Save skill";
+  $("skill-cancel").hidden = true;
+};
+
+const renderSkills = () => {
+  const list = $("skills-list");
+  if (!skillData.skills.length) {
+    list.replaceChildren(emptyRow("No saved skills yet."));
+    return;
+  }
+  list.replaceChildren(...skillData.skills.map((skill) => {
+    const copy = el("div", "item-copy",
+      el("span", "item-title", skill.name || skill.id),
+      el("span", "item-sub", `${skill.id} · ${skill.mode || "container"} · ${skill.strictness || "standard"}`));
+    const actions = el("div", "item-actions");
+    const edit = el("button", "link", "Edit");
+    edit.type = "button";
+    edit.setAttribute("aria-label", `Edit ${skill.id}`);
+    edit.addEventListener("click", async () => {
+      try {
+        const data = await apiGet(`/api/skills/${encodeURIComponent(skill.id)}`);
+        if (!data.skill) return;
+        editingSkill = { id: data.skill.id, version: data.skill.version };
+        $("skill-id").value = data.skill.id;
+        $("skill-name").value = data.skill.name || "";
+        $("skill-content").value = data.skill.raw || "";
+        $("skill-save").textContent = "Update skill";
+        $("skill-cancel").hidden = false;
+        setSkillsStatus("");
+        $("skill-content").focus();
+      } catch {
+        setSkillsStatus("Couldn't load that skill.");
+      }
+    });
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete ${skill.id}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/skills/${encodeURIComponent(skill.id)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (editingSkill?.id === skill.id) resetSkillForm();
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that skill.");
+      }
+    });
+    actions.append(edit, remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const renderRoutines = () => {
+  const list = $("routines-list");
+  if (!skillData.routines.length) {
+    list.replaceChildren(emptyRow("No routines scheduled."));
+    return;
+  }
+  list.replaceChildren(...skillData.routines.map((routine) => {
+    const copy = el("div", "item-copy",
+      el("span", "item-title", routine.name || routine.id),
+      el("span", "item-sub", `${routine.schedule} · ${routine.mode || "container"} · ${routine.strictness || "standard"}${routine.enabled === false ? " · paused" : ""}`));
+    const actions = el("div", "item-actions");
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete routine ${routine.id}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/routines/${encodeURIComponent(routine.id)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that routine.");
+      }
+    });
+    actions.append(remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const renderMemory = () => {
+  const list = $("memory-list");
+  if (!skillData.notes.length) {
+    list.replaceChildren(emptyRow("No memory notes yet."));
+    return;
+  }
+  list.replaceChildren(...skillData.notes.map((note) => {
+    const preview = el("pre", "note-preview");
+    preview.hidden = true;
+    const copy = el("div", "item-copy",
+      el("span", "item-title", note.title || note.key),
+      el("span", "item-sub", `${note.key} · ${note.size ?? 0} bytes`));
+    copy.append(preview);
+    const actions = el("div", "item-actions");
+    const viewButton = el("button", "link", "View");
+    viewButton.type = "button";
+    viewButton.setAttribute("aria-label", `View memory note ${note.key}`);
+    viewButton.addEventListener("click", async () => {
+      if (!preview.hidden) {
+        preview.hidden = true;
+        viewButton.textContent = "View";
+        return;
+      }
+      try {
+        const data = await apiGet(`/api/memory/${encodeURIComponent(note.key)}`);
+        if (!data.note) return;
+        preview.textContent = data.note.content;
+        preview.hidden = false;
+        viewButton.textContent = "Hide";
+      } catch {
+        setSkillsStatus("Couldn't read that memory note.");
+      }
+    });
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete memory note ${note.key}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/memory/${encodeURIComponent(note.key)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that memory note.");
+      }
+    });
+    actions.append(viewButton, remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const refreshSkillsPanel = async () => {
+  try {
+    const [skills, routines, memory] = await Promise.all([
+      apiGet("/api/skills"),
+      apiGet("/api/routines"),
+      apiGet("/api/memory"),
+    ]);
+    skillData.skills = Array.isArray(skills.skills) ? skills.skills : [];
+    skillData.routines = Array.isArray(routines.routines) ? routines.routines : [];
+    skillData.notes = Array.isArray(memory.notes) ? memory.notes : [];
+    renderSkills();
+    renderRoutines();
+    renderMemory();
+  } catch {
+    setSkillsStatus("Skills storage is unavailable.");
+  }
+};
+
+$("skill-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = $("skill-id").value.trim();
+  const name = $("skill-name").value.trim();
+  let content = $("skill-content").value;
+  if (!id) {
+    setSkillsStatus("Add a skill id first.");
+    return;
+  }
+  if (!content.trim() && name) content = `# ${name}\n\n`;
+  if (!content.trim()) {
+    setSkillsStatus("Add Markdown content or a name first.");
+    return;
+  }
+  const body = { content };
+  if (editingSkill && editingSkill.id === id && editingSkill.version) {
+    body.expectedVersion = editingSkill.version;
+  }
+  try {
+    const res = await apiPut(`/api/skills/${encodeURIComponent(id)}`, body);
+    if (res.status === 409) {
+      setSkillsStatus("This skill changed elsewhere. Load it again and retry.");
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setSkillsStatus(data.message || data.error || "Couldn't save that skill.");
+      return;
+    }
+    resetSkillForm();
+    setSkillsStatus("");
+    await refreshSkillsPanel();
+  } catch {
+    setSkillsStatus("Couldn't save that skill.");
+  }
+});
+$("skill-cancel").addEventListener("click", () => { resetSkillForm(); setSkillsStatus(""); });
+
 const STRICTNESS_HINTS = {
   standard: "Pauses purchases, payments, destructive commands, security settings and host escalation.",
   careful: "Also pauses external sends, file deletes, package installs and privileged commands.",
@@ -927,6 +1136,7 @@ const showPanel = (open) => {
   save();
   $("panel").hidden = !open;
   $("toggle-panel").setAttribute("aria-expanded", String(open));
+  if (open && settings.tab === "skills") refreshSkillsPanel();
 };
 const showTab = (tab) => {
   settings.tab = tab;
@@ -936,6 +1146,8 @@ const showTab = (tab) => {
   });
   $("pane-activity").hidden = tab !== "activity";
   $("pane-settings").hidden = tab !== "settings";
+  $("pane-skills").hidden = tab !== "skills";
+  if (tab === "skills") refreshSkillsPanel();
 };
 
 bind("fit", "fit", applyDisplay);

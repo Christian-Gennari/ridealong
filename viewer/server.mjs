@@ -21,6 +21,8 @@ import {
   decodeBinaryFrame,
 } from "../shared/frame-protocol.mjs";
 import { createRfbFilter } from "./rfb-filter.mjs";
+import { createSkillStore, resolveSkillPaths } from "../skills/store.mjs";
+import { createMemoryStore } from "../skills/memory.mjs";
 
 const HOST = process.env.VIEWER_HOST || "127.0.0.1";
 const PORT = Number(process.env.VIEWER_PORT || 6086);
@@ -446,6 +448,29 @@ const held = (session) => state.mode === "control" && (!session || followed === 
 const place = (turn) => turn === state.turns[0] ? { front: true, left: Math.max(0, turn.deadline - Date.now()) } : { front: false, left: null };
 const locked = () => state.mode === "watch" || (state.mode === "auto" && !state.turns.length);
 
+// Local skills, routines and memory. Resolved lazily so browser-only viewers
+// never create directories they do not use.
+let skillRuntime = null;
+const getSkillRuntime = () => {
+  if (skillRuntime) return skillRuntime;
+  const rootOverride = process.env.RIDEALONG_SKILLS_DIR
+    || process.env.RIDEALONG_STATE_DIR
+    || process.env.STATE_DIR
+    || "";
+  const paths = resolveSkillPaths({
+    mode: HOST_MODE ? "host" : "container",
+    ...(rootOverride ? { rootDir: rootOverride } : {}),
+    env: process.env,
+  });
+  const store = createSkillStore({ paths });
+  const memory = createMemoryStore({
+    memoryDir: paths.memoryDir,
+    mode: HOST_MODE ? "host" : "container",
+  });
+  skillRuntime = { store, memory, paths };
+  return skillRuntime;
+};
+
 // The desktop driver is optional: the viewer keeps working without its socket.
 const desktopSockPath = () => process.env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock";
 let desktopDriver = null;
@@ -631,11 +656,11 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-const readBody = (req) => new Promise((resolve, reject) => {
+const readBody = (req, maxBytes = 8192) => new Promise((resolve, reject) => {
   let raw = "";
   req.on("data", (c) => {
     raw += c;
-    if (raw.length > 8192) { reject(new Error("too large")); req.destroy(); }
+    if (Buffer.byteLength(raw) > maxBytes) { reject(new Error("too large")); req.destroy(); }
   });
   req.on("end", () => {
     try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
@@ -1227,6 +1252,128 @@ const api = {
   },
 };
 
+const skillError = (res, err) => {
+  const code = err?.code || "error";
+  if (code === "version_conflict") {
+    return json(res, 409, {
+      error: "version_conflict",
+      message: err?.message || "version conflict",
+      currentVersion: err?.currentVersion ?? null,
+      expectedVersion: err?.expectedVersion ?? null,
+    });
+  }
+  if (code === "not_found") {
+    return json(res, 404, { error: "not_found", message: err?.message || "not found" });
+  }
+  return json(res, 400, { error: code, message: err?.message || String(err) });
+};
+
+// Skills, routines and memory management endpoints. Auth, host allow-list and
+// origin checks run in the main request handler before this is reached.
+const handleSkillApi = async (req, res, url) => {
+  const pathname = url.pathname;
+  const method = req.method;
+  const decoded = (text) => {
+    try { return decodeURIComponent(text); } catch { return null; }
+  };
+  try {
+    if (pathname === "/api/skills") {
+      if (method !== "GET") return json(res, 405, { error: "method_not_allowed" }), true;
+      const { store } = getSkillRuntime();
+      json(res, 200, { skills: store.listSkills() });
+      return true;
+    }
+    if (pathname.startsWith("/api/skills/")) {
+      const { store } = getSkillRuntime();
+      const id = decoded(pathname.slice("/api/skills/".length));
+      if (id === null) return json(res, 400, { error: "invalid_id" }), true;
+      if (method === "GET") {
+        json(res, 200, { skill: store.readSkill(id) });
+        return true;
+      }
+      if (method === "PUT") {
+        const body = await readBody(req, 256 * 1024);
+        if (typeof body?.content !== "string") return json(res, 400, { error: "invalid_skill", message: "content must be a string" }), true;
+        const saved = store.writeSkill(id, body.content, { expectedVersion: body.expectedVersion });
+        json(res, 200, { ok: true, skill: saved, version: saved.version });
+        return true;
+      }
+      if (method === "DELETE") {
+        const deleted = store.deleteSkill(id);
+        json(res, 200, { ok: true, deleted });
+        return true;
+      }
+      json(res, 405, { error: "method_not_allowed" });
+      return true;
+    }
+    if (pathname === "/api/routines") {
+      if (method !== "GET") return json(res, 405, { error: "method_not_allowed" }), true;
+      const { store } = getSkillRuntime();
+      json(res, 200, { routines: store.listRoutines() });
+      return true;
+    }
+    if (pathname.startsWith("/api/routines/")) {
+      const { store } = getSkillRuntime();
+      const id = decoded(pathname.slice("/api/routines/".length));
+      if (id === null) return json(res, 400, { error: "invalid_id" }), true;
+      if (method === "GET") {
+        json(res, 200, { routine: store.readRoutine(id) });
+        return true;
+      }
+      if (method === "PUT") {
+        const body = await readBody(req, 128 * 1024);
+        const rawRoutine = body?.routine;
+        if (!rawRoutine || typeof rawRoutine !== "object" || Array.isArray(rawRoutine)) {
+          return json(res, 400, { error: "invalid_routine", message: "routine must be an object" }), true;
+        }
+        if (rawRoutine.id === undefined || rawRoutine.id === null || rawRoutine.id === "") {
+          rawRoutine.id = id;
+        } else if (rawRoutine.id !== id) {
+          return json(res, 400, { error: "invalid_id", message: "routine id must match URL" }), true;
+        }
+        const saved = store.writeRoutine(rawRoutine, { expectedVersion: body.expectedVersion });
+        json(res, 200, { ok: true, routine: saved, version: saved.version });
+        return true;
+      }
+      if (method === "DELETE") {
+        const deleted = store.deleteRoutine(id);
+        json(res, 200, { ok: true, deleted });
+        return true;
+      }
+      json(res, 405, { error: "method_not_allowed" });
+      return true;
+    }
+    if (pathname === "/api/memory") {
+      if (method !== "GET") return json(res, 405, { error: "method_not_allowed" }), true;
+      const { memory } = getSkillRuntime();
+      json(res, 200, { notes: memory.listNotes() });
+      return true;
+    }
+    if (pathname.startsWith("/api/memory/")) {
+      const { memory } = getSkillRuntime();
+      const key = decoded(pathname.slice("/api/memory/".length));
+      if (key === null) return json(res, 400, { error: "invalid_key" }), true;
+      if (method === "GET") {
+        const note = memory.readNote(key);
+        if (!note) return json(res, 404, { error: "not_found" }), true;
+        json(res, 200, { note });
+        return true;
+      }
+      if (method === "DELETE") {
+        const deleted = memory.deleteNote(key);
+        json(res, 200, { ok: true, deleted });
+        return true;
+      }
+      json(res, 405, { error: "method_not_allowed" });
+      return true;
+    }
+  } catch (err) {
+    skillError(res, err);
+    return true;
+  }
+  return false;
+};
+
 const serveStatic = (res, pathname) => {
   const name = pathname === "/" ? "/index.html" : pathname;
   const file = path.normalize(path.join(PUBLIC, decodeURIComponent(name)));
@@ -1261,10 +1408,13 @@ const server = http.createServer(async (req, res) => {
   if (TOKEN && url.searchParams.get("token") === TOKEN) {
     res.setHeader("Set-Cookie", `ridealong=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
   }
-  if (req.method === "POST" && !extension && !sameOrigin(req)) return json(res, 403, { error: "origin" });
+  if ((req.method === "POST" || req.method === "PUT" || req.method === "DELETE") && !extension && !sameOrigin(req)) {
+    return json(res, 403, { error: "origin" });
+  }
   const route = api[`${req.method} ${url.pathname}`];
   try {
     if (route) return await route(req, res, url);
+    if (await handleSkillApi(req, res, url)) return;
     if (req.method === "GET") return serveStatic(res, url.pathname);
     json(res, 404, {});
   } catch (e) {

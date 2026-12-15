@@ -117,6 +117,7 @@
       <div class="panel-head"><div class="tabs segments" role="tablist">
         <button role="tab" data-tab="activity" aria-selected="true">Activity</button>
         <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+        <button role="tab" data-tab="skills" aria-selected="false">Skills</button>
         </div>
         <button class="icon small" id="close-panel" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
@@ -227,6 +228,44 @@
           </div>
         </details>
         <p class="about">Ridealong <span id="version"></span></p>
+      </div>
+
+      <div class="pane" id="pane-skills" hidden>
+        <div id="skills-panel">
+          <section>
+            <h3>Skills</h3>
+            <div class="group-card">
+              <form class="skill-form" id="skill-form">
+                <input id="skill-id" type="text" placeholder="skill-id" aria-label="Skill id" autocomplete="off" autocapitalize="off" spellcheck="false">
+                <input id="skill-name" type="text" placeholder="Skill name" aria-label="Skill name" autocomplete="off">
+                <textarea id="skill-content" rows="4" placeholder="# My skill&#10;&#10;Instructions for the agent..." aria-label="Skill Markdown"></textarea>
+                <div class="send-row">
+                  <button class="ghost" id="skill-save" type="submit">Save skill</button>
+                  <button class="link" id="skill-cancel" type="button" hidden>Cancel</button>
+                </div>
+              </form>
+              <ul class="item-list" id="skills-list"></ul>
+            </div>
+            <p class="hint">Markdown skills are saved locally and exposed to agents as MCP resources and tools.</p>
+          </section>
+
+          <section>
+            <h3>Routines</h3>
+            <div class="group-card">
+              <ul class="item-list" id="routines-list"></ul>
+            </div>
+            <p class="hint">Scheduled routines run saved skills or prompts with their own approval strictness.</p>
+          </section>
+
+          <section>
+            <h3>Memory</h3>
+            <div class="group-card">
+              <ul class="item-list" id="memory-list"></ul>
+            </div>
+            <p class="hint">Plain Markdown notes written by agents. View or delete any note here.</p>
+          </section>
+          <p class="hint" id="skills-status" role="status" aria-live="polite"></p>
+        </div>
       </div>
 
       <footer class="foot">

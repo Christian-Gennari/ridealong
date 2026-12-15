@@ -9,6 +9,14 @@
 !desktop
 desktop/test
 !desktop/*.mjs
+!skills
+skills/test
+!skills/*.mjs
+!voice
+voice/test
+!voice/*.mjs
+!voice/providers
+!voice/providers/*.mjs
 !ridealong-cursor
 !docker
 !driver/Cargo.toml

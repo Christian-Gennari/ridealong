@@ -36,6 +36,8 @@ COPY viewer/public viewer/public
 COPY mcp/ridealong-mcp.mjs mcp/
 COPY shared shared
 COPY desktop desktop
+COPY skills skills
+COPY voice voice
 COPY ridealong-cursor ridealong-cursor
 COPY docker/supervise.mjs ./
 COPY docker/ridealong-mcp /usr/local/bin/ridealong-mcp

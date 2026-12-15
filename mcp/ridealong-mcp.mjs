@@ -20,6 +20,16 @@ import { createDesktopSessionAdapter } from "../desktop/session-adapter.mjs";
 import { DESKTOP_TOOLS, createDesktopToolHandler, isDesktopTool } from "../desktop/tools.mjs";
 import { createPolicyEngine, isValidStrictness } from "../shared/policy.mjs";
 import { hostPaths as hostProtocolPaths } from "../shared/host-protocol.mjs";
+import { createSkillStore, resolveSkillPaths } from "../skills/store.mjs";
+import { createMemoryStore } from "../skills/memory.mjs";
+import {
+  SKILL_TOOLS,
+  createSkillToolHandler,
+  formatSkillsSummaryForInstructions,
+  isSkillTool,
+  listSkillResources,
+  readSkillResource,
+} from "../skills/tools.mjs";
 
 const rawArgv = process.argv.slice(2);
 let HOST_MODE = process.env.RIDEALONG_MODE === "host";
@@ -100,6 +110,38 @@ const policyEngine = createPolicyEngine({
 });
 const tutoringSessions = new Map(); // sessionId -> { caption }
 const isTutoringSession = (sessionId) => typeof sessionId === "string" && tutoringSessions.has(sessionId);
+
+// Local Markdown skills, routines and memory. Created on first use so browser-only
+// sessions never touch the storage directories.
+const SKILLS_ROOT = process.env.RIDEALONG_SKILLS_DIR || "";
+let skillsRuntime = null;
+const ensureSkillsRuntime = () => {
+  if (skillsRuntime) return skillsRuntime;
+  const paths = resolveSkillPaths({
+    mode: HOST_MODE ? "host" : "container",
+    ...(SKILLS_ROOT ? { rootDir: SKILLS_ROOT } : {}),
+    env: process.env,
+  });
+  const store = createSkillStore({ paths });
+  // The bridge performs the agent write policy check itself so approval pause
+  // flows through the viewer and is not duplicated in the memory store.
+  const memory = createMemoryStore({
+    memoryDir: paths.memoryDir,
+    mode: HOST_MODE ? "host" : "container",
+  });
+  const skillToolHandler = createSkillToolHandler({ store, memory });
+  skillsRuntime = { store, memory, paths, skillToolHandler };
+  return skillsRuntime;
+};
+const skillsInstructions = () => {
+  try {
+    const { store } = ensureSkillsRuntime();
+    if (!store.listSkills().length) return "";
+    return formatSkillsSummaryForInstructions(store);
+  } catch {
+    return "";
+  }
+};
 
 // The shared folder, as the container sees it (our working directory) and as the
 // agent's computer does. They differ on Windows, where C:\Users\me\ridealong-files
@@ -184,7 +226,9 @@ if (child) {
 
 const toClient = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 const toChild = (msg) => { if (child) child.stdin.write(JSON.stringify(msg) + "\n"); };
-const instructionsForMode = () => (HOST_MODE ? HOST_INSTRUCTIONS : INSTRUCTIONS);
+const instructionsForMode = () => [HOST_MODE ? HOST_INSTRUCTIONS : INSTRUCTIONS, skillsInstructions()]
+  .filter(Boolean)
+  .join("\n\n");
 
 // Best-effort registration with the container subreaper init, when it is there.
 const notifyInit = (op, sid = sessionId) => {
@@ -1283,6 +1327,69 @@ const hostHandover = async (msg, { reason } = {}) => {
   reply(msg, "The human handed control back. Take a new desktop_snapshot before continuing: the desktop has probably changed.");
 };
 
+const sendSkillOutcome = async (msg, payload, isError = false) => {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const result = {
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: "text", text }],
+  };
+  await appendPendingSteering(result).catch(() => {});
+  toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result }));
+};
+
+const handleSkillToolCall = async (msg, args) => {
+  const { name } = msg.params;
+  const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  try {
+    const { memory, skillToolHandler } = ensureSkillsRuntime();
+    if (name === "ridealong_memory_write") {
+      // Existing notes are overwrite-checked; new notes simply create a file.
+      const existing = memory.readNote(input.key);
+      if (existing) {
+        const sid = sessionId ?? (await (session ?? register()));
+        const evalResult = await policyEngine.evaluate({
+          sessionId: sid ?? "",
+          tool: "ridealong_memory_write",
+          action: "overwrite",
+          args: { key: input.key, path: `${memory.memoryDir}/${input.key}.md`, overwrite: true },
+          app: "memory",
+          mode: HOST_MODE ? "host" : "container",
+          isMutating: true,
+        });
+        const refused = await checkPolicyDecision(evalResult, { sid, name, args: input });
+        if (refused) return await sendSkillOutcome(msg, refused, true);
+      }
+    }
+    const result = await skillToolHandler(name, input);
+    await sendSkillOutcome(msg, result ?? { ok: true });
+  } catch (err) {
+    const text = err?.code ? `${err.code}: ${err.message || String(err)}` : (err?.message || String(err));
+    await sendSkillOutcome(msg, text, true);
+  }
+};
+
+const handleResourceRequest = (msg) => {
+  try {
+    const { store } = ensureSkillsRuntime();
+    if (msg.method === "resources/list") {
+      toClient({ jsonrpc: "2.0", id: msg.id, result: { resources: listSkillResources(store) } });
+      return;
+    }
+    if (msg.method === "resources/read") {
+      const content = readSkillResource(store, msg.params?.uri);
+      toClient({ jsonrpc: "2.0", id: msg.id, result: { contents: [content] } });
+    }
+  } catch (err) {
+    if (msg.id !== undefined) {
+      toClient({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: err?.message || String(err), data: { code: err?.code || "error" } },
+      });
+    }
+  }
+};
+
 const handleToolCall = async (msg) => {
   const { name, arguments: args = {} } = msg.params;
 
@@ -1290,6 +1397,7 @@ const handleToolCall = async (msg) => {
     if (HOST_MODE && !HOST_BROWSER) return hostHandover(msg, args);
     return handover(msg, args);
   }
+  if (isSkillTool(name)) return handleSkillToolCall(msg, args);
   if (isDesktopTool(name)) return handleDesktopToolCall(msg, args);
   if (HOST_MODE && !HOST_BROWSER) {
     if (name === "browser_handover" || name === "handover") return hostHandover(msg, args);
@@ -1682,7 +1790,11 @@ async function finish() {
 }
 
 const canonicalHandoverTool = () => DESKTOP_TOOLS.filter((tool) => tool.name === "ridealong_handover");
-const directTools = () => [HANDOVER_TOOL, ...(DESKTOP_ENABLED ? DESKTOP_TOOLS : canonicalHandoverTool())];
+const directTools = () => [
+  HANDOVER_TOOL,
+  ...(DESKTOP_ENABLED ? DESKTOP_TOOLS : canonicalHandoverTool()),
+  ...SKILL_TOOLS,
+];
 
 createInterface({ input: process.stdin }).on("line", (line) => {
   if (PLAIN) {
@@ -1719,6 +1831,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }));
     return;
   }
+  if (msg.method === "resources/list" || msg.method === "resources/read") {
+    handleResourceRequest(msg);
+    return;
+  }
   if (!child) {
     if (msg.method === "initialize" && msg.id !== undefined) {
       toClient({
@@ -1726,7 +1842,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         id: msg.id,
         result: {
           protocolVersion: msg.params?.protocolVersion || "2025-06-18",
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: "ridealong", version: "1.0.0" },
           instructions: instructionsForMode(),
         },
@@ -1767,9 +1883,14 @@ if (child) {
       msg.result.tools.push(HANDOVER_TOOL);
       if (DESKTOP_ENABLED) msg.result.tools.push(...DESKTOP_TOOLS);
       else msg.result.tools.push(...canonicalHandoverTool());
+      msg.result.tools.push(...SKILL_TOOLS);
     }
     if (initIds.delete(msg.id) && msg.result) {
       msg.result.instructions = [msg.result.instructions, instructionsForMode()].filter(Boolean).join("\n\n");
+      const caps = msg.result.capabilities && typeof msg.result.capabilities === "object"
+        ? msg.result.capabilities
+        : {};
+      msg.result.capabilities = { ...caps, resources: caps.resources ?? {} };
     }
     toClient(msg);
   });
