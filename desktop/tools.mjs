@@ -272,6 +272,81 @@ export const DESKTOP_TOOLS = [
     },
   },
   {
+    name: "desktop_actions",
+    description: "Run 1 to 64 desktop input actions in one ordered batch (click, move, drag, scroll, type, key or bounded wait). Every action is validated and policy checked before the batch starts; the whole batch is refused if any action is blocked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+        actions: {
+          type: "array",
+          minimum: 1,
+          maximum: 64,
+          description: "Ordered desktop actions to execute as one batch.",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", enum: ["click", "move", "drag", "scroll", "type", "key", "wait"] },
+              x: { type: "number" },
+              y: { type: "number" },
+              ref: { type: "string" },
+              button: { type: "string", enum: ["left", "middle", "right"] },
+              clickCount: { type: "integer", minimum: 1, maximum: 3 },
+              modifiers: { type: "array", items: { type: "string" } },
+              durationMs: { type: "integer", minimum: 0, maximum: 30000 },
+              from: {
+                type: "object",
+                properties: { x: { type: "number" }, y: { type: "number" } },
+                required: ["x", "y"],
+              },
+              to: {
+                type: "object",
+                properties: { x: { type: "number" }, y: { type: "number" } },
+                required: ["x", "y"],
+              },
+              fromX: { type: "number" },
+              fromY: { type: "number" },
+              toX: { type: "number" },
+              toY: { type: "number" },
+              deltaX: { type: "number" },
+              deltaY: { type: "number" },
+              text: { type: "string" },
+              method: { type: "string", enum: ["auto", "keyboard", "clipboard"] },
+              key: { type: "string" },
+              ms: { type: "integer", minimum: 0, maximum: 5000 },
+            },
+            required: ["type"],
+          },
+        },
+      },
+      required: ["actions"],
+    },
+  },
+  {
+    name: "desktop_wait_for_change",
+    description: "Wait until the desktop changes (or the timeout passes) and report the change sequence and changed pixel count. Read-only and allowed in tutoring mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+        sinceSeq: { type: "integer", minimum: 0, description: "Last observed frame or change sequence." },
+        timeoutMs: { type: "integer", minimum: 0, maximum: 30000, description: "Maximum time to wait (default 3000 ms)." },
+        pollMs: { type: "integer", minimum: 25, maximum: 2000, description: "Polling interval (default 100 ms)." },
+        minChangedPixels: { type: "integer", minimum: 0, description: "Minimum changed pixels needed to report a change." },
+      },
+    },
+  },
+  {
+    name: "ridealong_steer",
+    description: "Read and drain any pending human steering messages for this session. Read-only; mid-task steering is also appended to desktop tool results automatically.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+      },
+    },
+  },
+  {
     name: "desktop_handover",
     description: "Hand the desktop to the human for something only they can do (a password, 2FA code, CAPTCHA or decision). Their viewer unlocks and shows the reason, and this waits until they hand back.",
     inputSchema: {
@@ -406,9 +481,15 @@ export function createDesktopToolHandler({
   isTutoring,
   onTutoringChange,
   onStop,
+  onReadSteering,
   sessionId: defaultSessionId,
 } = {}) {
-  if (!driver || typeof driver.request !== "function" && typeof driver.call !== "function") {
+  if (!driver || (
+    typeof driver.request !== "function"
+    && typeof driver.call !== "function"
+    && typeof driver.actionsBatch !== "function"
+    && typeof driver.waitForChange !== "function"
+  )) {
     throw new TypeError("createDesktopToolHandler requires a desktop driver client");
   }
 
@@ -420,6 +501,11 @@ export function createDesktopToolHandler({
   const callOverlay = (rpcMethod, clientMethod, params) => {
     if (typeof driver[clientMethod] === "function") return driver[clientMethod](params);
     return callDriver(rpcMethod, params);
+  };
+
+  const callDriverMethod = (clientMethod, rpcMethod, params, options) => {
+    if (typeof driver[clientMethod] === "function") return driver[clientMethod](params, options);
+    return callDriver(rpcMethod, params, options);
   };
 
   const localTutoring = new Set();
@@ -481,6 +567,107 @@ export function createDesktopToolHandler({
       params.modifiers = args.modifiers.map((modifier) => normalizeKeyName(modifier));
     }
     return params;
+  };
+
+  const parseDuration = (value, name, max) => {
+    if (value === undefined) return undefined;
+    const durationMs = Number(value);
+    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > max) {
+      throw invalid(`${name} must be between 0 and ${max}`);
+    }
+    return Math.round(durationMs);
+  };
+
+  const normalizeBatchAction = (raw, index) => {
+    const label = `actions[${index}]`;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw invalid(`${label} must be an object`);
+    }
+    const type = raw.type;
+    if (!["click", "move", "drag", "scroll", "type", "key", "wait"].includes(type)) {
+      throw invalid(`${label}.type must be click, move, drag, scroll, type, key or wait`);
+    }
+    if (type === "click") {
+      const parsed = parsePointOrRef(raw);
+      return {
+        type: "click",
+        ...parsed,
+        button: parsed.button ?? "left",
+        clickCount: parsed.clickCount ?? 1,
+      };
+    }
+    if (type === "move") {
+      const { x, y } = validateCoords(raw.x, raw.y);
+      const durationMs = parseDuration(raw.durationMs, `${label}.durationMs`, 10000);
+      return { type: "move", x, y, ...(durationMs !== undefined ? { durationMs } : {}) };
+    }
+    if (type === "drag") {
+      const from = raw.from ?? (raw.fromX !== undefined || raw.fromY !== undefined
+        ? { x: raw.fromX, y: raw.fromY }
+        : null);
+      const to = raw.to ?? (raw.toX !== undefined || raw.toY !== undefined
+        ? { x: raw.toX, y: raw.toY }
+        : null);
+      if (!from || !to) throw invalid(`${label} drag requires from and to coordinates`);
+      const start = validateCoords(from);
+      const end = validateCoords(to);
+      const out = {
+        type: "drag",
+        fromX: start.x,
+        fromY: start.y,
+        toX: end.x,
+        toY: end.y,
+      };
+      if (raw.button !== undefined) {
+        if (!["left", "middle", "right"].includes(raw.button)) {
+          throw invalid(`${label}.button must be left, middle or right`);
+        }
+        out.button = raw.button;
+      }
+      const durationMs = parseDuration(raw.durationMs, `${label}.durationMs`, 30000);
+      if (durationMs !== undefined) out.durationMs = durationMs;
+      return out;
+    }
+    if (type === "scroll") {
+      const out = { type: "scroll" };
+      if (raw.x !== undefined || raw.y !== undefined) {
+        const coords = validateCoords(raw.x, raw.y);
+        out.x = coords.x;
+        out.y = coords.y;
+      }
+      const deltaX = raw.deltaX ?? raw.dx ?? 0;
+      const deltaY = raw.deltaY ?? raw.dy ?? 0;
+      const nx = Number(deltaX);
+      const ny = Number(deltaY);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        throw invalid(`${label}.deltaX and deltaY must be finite numbers`);
+      }
+      out.deltaX = Math.round(nx);
+      out.deltaY = Math.round(ny);
+      return out;
+    }
+    if (type === "type") {
+      if (typeof raw.text !== "string") throw invalid(`${label}.text must be a string`);
+      if (raw.method !== undefined && !["auto", "keyboard", "clipboard"].includes(raw.method)) {
+        throw invalid(`${label}.method must be auto, keyboard or clipboard`);
+      }
+      return {
+        type: "type",
+        text: raw.text,
+        ...(raw.method !== undefined ? { method: raw.method } : {}),
+      };
+    }
+    if (type === "key") {
+      const key = normalizeKeyName(raw.key);
+      const durationMs = parseDuration(raw.durationMs, `${label}.durationMs`, 10000);
+      return { type: "key", key, ...(durationMs !== undefined ? { durationMs } : {}) };
+    }
+    // wait: bounded to 0..5000 ms.
+    const rawMs = raw.ms ?? raw.durationMs ?? 0;
+    const numeric = Number(rawMs);
+    if (!Number.isFinite(numeric)) throw invalid(`${label}.ms must be a finite number`);
+    const ms = Math.max(0, Math.min(5000, Math.trunc(numeric)));
+    return { type: "wait", ms };
   };
 
   const readClipboardText = async (sessionId) => {
@@ -792,6 +979,82 @@ export function createDesktopToolHandler({
       return handover(args);
     },
 
+    async desktop_actions(args) {
+      const sessionId = resolveSessionId(args);
+      const rawActions = args.actions;
+      if (!Array.isArray(rawActions)) throw invalid("actions must be an array");
+      if (rawActions.length < 1 || rawActions.length > 64) {
+        throw invalid("actions must contain between 1 and 64 actions");
+      }
+      const actions = rawActions.map((raw, index) => normalizeBatchAction(raw, index));
+      const params = await withLease({ sessionId, actions });
+      const waitMs = actions.reduce((sum, action) => sum + (action.type === "wait" ? action.ms : 0), 0);
+      const timeoutMs = Math.min(360000, 30000 + waitMs * 2 + actions.length * 500);
+      return jsonContent(await callDriverMethod("actionsBatch", "actions_batch", params, { timeoutMs }));
+    },
+
+    async desktop_wait_for_change(args) {
+      const sessionId = resolveSessionId(args, { required: false });
+      let timeoutMs = 3000;
+      if (args.timeoutMs !== undefined) {
+        const value = Number(args.timeoutMs);
+        if (!Number.isFinite(value) || value < 0 || value > 30000) {
+          throw invalid("timeoutMs must be between 0 and 30000");
+        }
+        timeoutMs = Math.round(value);
+      }
+      let pollMs = 100;
+      if (args.pollMs !== undefined) {
+        const value = Number(args.pollMs);
+        if (!Number.isFinite(value) || value < 25 || value > 2000) {
+          throw invalid("pollMs must be between 25 and 2000");
+        }
+        pollMs = Math.round(value);
+      }
+      const params = {};
+      if (sessionId) params.sessionId = sessionId;
+      if (args.sinceSeq !== undefined) {
+        const seq = Number(args.sinceSeq);
+        if (!Number.isInteger(seq) || seq < 0) {
+          throw invalid("sinceSeq must be a non-negative integer");
+        }
+        params.sinceSeq = seq;
+      }
+      params.timeoutMs = timeoutMs;
+      params.pollMs = pollMs;
+      if (args.minChangedPixels !== undefined) {
+        const pixels = Number(args.minChangedPixels);
+        if (!Number.isFinite(pixels) || pixels < 0) {
+          throw invalid("minChangedPixels must be a non-negative number");
+        }
+        params.minChangedPixels = Math.round(pixels);
+      }
+      return jsonContent(await callDriverMethod("waitForChange", "wait_for_change", params, {
+        timeoutMs: timeoutMs + 5000,
+      }));
+    },
+
+    async ridealong_steer(args) {
+      const sessionId = resolveSessionId(args, { required: false });
+      let raw = null;
+      if (typeof onReadSteering === "function") {
+        raw = await onReadSteering(sessionId ? { sessionId } : {});
+      }
+      let messages = [];
+      if (Array.isArray(raw)) messages = raw;
+      else if (Array.isArray(raw?.messages)) messages = raw.messages;
+      else if (raw && typeof raw.text === "string") messages = [raw];
+      let count = messages.length;
+      if (raw && !Array.isArray(raw) && Number.isFinite(Number(raw.count))) {
+        count = Math.max(0, Math.trunc(Number(raw.count)));
+      }
+      return jsonContent({
+        ...(sessionId ? { sessionId } : {}),
+        messages,
+        count,
+      });
+    },
+
     async ridealong_handover(args) {
       return handover(args);
     },
@@ -961,7 +1224,8 @@ export function createDesktopToolHandler({
     if (!fn) throw invalid(`Unknown desktop tool: ${String(name)}`);
     const args = asArgs(rawArgs);
     const readOnlyClipboard = name === "desktop_clipboard" && args.action === "get";
-    if (MUTATING_DESKTOP_TOOLS.has(name) && !readOnlyClipboard) {
+    const isMutatingTool = MUTATING_DESKTOP_TOOLS.has(name) || name === "desktop_actions";
+    if (isMutatingTool && !readOnlyClipboard) {
       const sid = args.sessionId ?? defaultSessionId;
       if (sessionInTutoring(sid)) {
         throw new DesktopError(

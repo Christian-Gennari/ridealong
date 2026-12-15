@@ -14,6 +14,12 @@ import { createDesktopClient } from "../desktop/client.mjs";
 import { createLedgerStore } from "../shared/ledger.mjs";
 import { isValidStrictness } from "../shared/policy.mjs";
 import { SESSION_STATUS, retryWithBackoff, sleep } from "../shared/session-runtime.mjs";
+import {
+  FRAME_HEADER_BYTES,
+  FRAME_KIND,
+  createFrameBackpressure,
+  decodeBinaryFrame,
+} from "../shared/frame-protocol.mjs";
 import { createRfbFilter } from "./rfb-filter.mjs";
 
 const HOST = process.env.VIEWER_HOST || "127.0.0.1";
@@ -82,6 +88,27 @@ const state = {
   panicReason: "",
   panicAt: null,
   strictness: INITIAL_STRICTNESS,
+  steering: new Map(),
+  voice: {
+    active: false,
+    provider: "local",
+    inputMode: "push_to_talk",
+    capturing: false,
+    speaking: false,
+    cloudConsent: false,
+    caption: "",
+  },
+};
+const steeringTotalCount = () => {
+  let total = 0;
+  for (const queue of state.steering.values()) total += queue.length;
+  return total;
+};
+const clearSteeringForSession = (sessionId) => {
+  if (typeof sessionId === "string" && sessionId) state.steering.delete(sessionId);
+};
+const clearAllSteering = () => {
+  state.steering.clear();
 };
 const sessions = new Map();
 const streams = new Set();
@@ -359,6 +386,7 @@ const runSessionTeardown = async (session, { closeItsTab }) => {
     ledgerRemove(session.id);
     sessions.delete(session.id);
     state.turns = state.turns.filter((t) => t.session !== session.id);
+    clearSteeringForSession(session.id);
     publish();
   }
   return { verified };
@@ -374,6 +402,7 @@ const beginSessionTeardown = (id, { closeItsTab = true, extraTabs = [] } = {}) =
   session.status = SESSION_STATUS.CLOSING;
   session.closingAt = Date.now();
   state.turns = state.turns.filter((t) => t.session !== id);
+  clearSteeringForSession(id);
   persistSession(session);
   publish();
   const promise = runSessionTeardown(session, { closeItsTab });
@@ -517,6 +546,8 @@ const view = () => {
     tutoring: current?.tutoring === true,
     tutoringCaption: current?.tutoringCaption ?? "",
     hostState: pauseFields().state,
+    voice: { ...state.voice },
+    pendingSteeringCount: steeringTotalCount(),
     braveDown: braveDown(), version: process.env.RIDEALONG_VERSION || "dev",
     rules, staleDays: imageAge() > BRAVE_STALE_DAYS ? Math.floor(imageAge()) : 0,
   };
@@ -545,7 +576,7 @@ const publish = () => {
 };
 
 const log = (who, text, extra) => {
-  if (!extra?.answers && state.activity[0]?.who === who && state.activity[0]?.text === text) return;
+  if (!extra?.answers && !extra?.steering && state.activity[0]?.who === who && state.activity[0]?.text === text) return;
   state.activity.unshift({ who, text, at: Date.now(), ...extra });
   state.activity.length = Math.min(state.activity.length, ACTIVITY_LIMIT);
 };
@@ -710,6 +741,8 @@ const api = {
       strictness: state.strictness,
       state: pauseFields().state,
       mode: state.mode,
+      voice: { ...state.voice },
+      pendingSteeringCount: steeringTotalCount(),
     });
   },
   "POST /api/brave/restart": (req, res) => {
@@ -747,6 +780,78 @@ const api = {
     json(res, 200, { ok: true, strictness: state.strictness });
   },
   "GET /api/needs-you": (req, res) => json(res, 200, { needsYou: buildNeedsYou() }),
+  "POST /api/steer": async (req, res) => {
+    const body = await readBody(req);
+    const rawSession = typeof body?.sessionId === "string" && body.sessionId.trim()
+      ? body.sessionId.trim()
+      : followed;
+    if (typeof rawSession !== "string" || !rawSession) {
+      return json(res, 400, { error: "session" });
+    }
+    if (typeof body?.text !== "string") return json(res, 400, { error: "text" });
+    const text = body.text.trim();
+    if (!text) return json(res, 400, { error: "text" });
+    if (text.length > 1000) return json(res, 400, { error: "text_too_long" });
+    const entry = {
+      id: crypto.randomUUID(),
+      sessionId: rawSession,
+      text,
+      createdAt: Date.now(),
+    };
+    const queue = state.steering.get(rawSession) ?? [];
+    queue.push(entry);
+    state.steering.set(rawSession, queue);
+    log("You", `Steering: ${clip(text, 60)}`, {
+      session: rawSession,
+      steering: true,
+      steeringId: entry.id,
+    });
+    publish();
+    json(res, 200, {
+      ok: true,
+      id: entry.id,
+      sessionId: rawSession,
+      queued: queue.length,
+    });
+  },
+  "GET /api/steer": (req, res, url) => {
+    const querySession = url.searchParams.get("sessionId");
+    const sid = typeof querySession === "string" && querySession.trim() ? querySession.trim() : followed;
+    if (typeof sid !== "string" || !sid) return json(res, 200, { messages: [], count: 0 });
+    const queue = state.steering.get(sid) ?? [];
+    const messages = [...queue];
+    const drainParam = String(url.searchParams.get("drain") ?? "").toLowerCase();
+    const drain = drainParam === "1" || drainParam === "true";
+    if (drain && queue.length > 0) {
+      state.steering.delete(sid);
+      publish();
+    }
+    json(res, 200, { messages, count: messages.length });
+  },
+  "GET /api/voice": (req, res) => json(res, 200, { ...state.voice }),
+  "POST /api/voice": async (req, res) => {
+    const body = await readBody(req);
+    const updates = {};
+    for (const field of ["active", "capturing", "speaking", "cloudConsent"]) {
+      if (body?.[field] === undefined) continue;
+      if (typeof body[field] !== "boolean") return json(res, 400, { error: "invalid_voice" });
+      updates[field] = body[field];
+    }
+    for (const field of ["provider", "inputMode"]) {
+      if (body?.[field] === undefined) continue;
+      if (typeof body[field] !== "string" || !body[field].trim()) {
+        return json(res, 400, { error: "invalid_voice" });
+      }
+      updates[field] = clip(body[field], 40);
+    }
+    if (body?.caption !== undefined) {
+      if (typeof body.caption !== "string") return json(res, 400, { error: "invalid_voice" });
+      updates.caption = clip(body.caption, 500);
+    }
+    Object.assign(state.voice, updates);
+    publish();
+    json(res, 200, { ok: true, voice: { ...state.voice } });
+  },
   "GET /api/rules": (req, res) => json(res, 200, { hosts: rules }),
   "POST /api/rules": async (req, res) => {
     const { hosts } = await readBody(req);
@@ -781,6 +886,10 @@ const api = {
     state.panicActive = true;
     state.panicReason = reasonText;
     state.panicAt = Date.now();
+    clearAllSteering();
+    state.voice.capturing = false;
+    state.voice.speaking = false;
+    state.voice.active = false;
     const stopped = state.turns.splice(0);
     for (const turn of stopped) {
       answered.set(turn.id, true);
@@ -1165,13 +1274,48 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has("binary") ? "binary" : false) });
 const hostStreamWss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has("binary") ? "binary" : false) });
-const hostStreams = new Set();
+// ws -> { backpressure } so each viewer gets latest-frame-wins delivery.
+const hostStreams = new Map();
+const parseHostStreamMessage = (data) => {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (buf.length >= FRAME_HEADER_BYTES) {
+    try {
+      const decoded = decodeBinaryFrame(buf);
+      if (decoded.kind === FRAME_KIND.ACK) return { ack: true, ackSeq: decoded.seq };
+      return { seq: decoded.seq };
+    } catch { /* not a binary frame */ }
+  }
+  try {
+    const message = JSON.parse(buf.toString("utf8"));
+    if (message && message.type === "frame.ack") {
+      const seq = Number(message.seq);
+      return { ack: true, ackSeq: Number.isFinite(seq) ? seq : null };
+    }
+    const seq = Number(message?.seq);
+    return { seq: Number.isFinite(seq) ? seq : undefined };
+  } catch {
+    return {};
+  }
+};
 hostStreamWss.on("connection", (ws) => {
-  hostStreams.add(ws);
+  hostStreams.set(ws, { backpressure: createFrameBackpressure() });
+  const safeSend = (client, payload) => {
+    if (client.readyState !== 1) return;
+    try { client.send(payload); } catch { /* client vanished */ }
+  };
   ws.on("message", (data) => {
-    for (const client of hostStreams) {
-      if (client === ws) continue;
-      if (client.readyState === 1) client.send(data);
+    const parsed = parseHostStreamMessage(data);
+    if (parsed.ack) {
+      const meta = hostStreams.get(ws);
+      if (!meta || parsed.ackSeq === null || parsed.ackSeq === undefined) return;
+      const next = meta.backpressure.ack(parsed.ackSeq);
+      if (next.action === "send" && next.frame) safeSend(ws, next.frame.data);
+      return;
+    }
+    for (const [client, meta] of hostStreams) {
+      if (client === ws || client.readyState !== 1) continue;
+      const pushed = meta.backpressure.push({ seq: parsed.seq, data });
+      if (pushed.action === "send") safeSend(client, pushed.frame.data);
     }
   });
   const drop = () => hostStreams.delete(ws);

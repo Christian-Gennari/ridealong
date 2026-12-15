@@ -381,6 +381,245 @@ const renderTutoring = () => {
   badge.title = caption ? `Tutoring mode: ${caption}` : "Tutoring mode";
 };
 
+ // Voice status, push-to-talk state, recording indicator and live captions.
+let voiceState = {
+  active: false,
+  provider: "local",
+  inputMode: "push_to_talk",
+  capturing: false,
+  speaking: false,
+  cloudConsent: false,
+  caption: "",
+};
+const currentVoice = () => ({ ...voiceState, ...(view?.voice ?? {}) });
+const renderVoice = () => {
+  const indicator = $("voice-indicator");
+  const button = $("voice-btn");
+  const captions = $("live-captions");
+  if (!view) {
+    indicator.hidden = true;
+    captions.hidden = true;
+    button.setAttribute("aria-pressed", "false");
+    return;
+  }
+  const voice = currentVoice();
+  const streaming = Boolean(voice.active || voice.capturing || voice.speaking);
+  indicator.hidden = !streaming;
+  indicator.textContent = voice.capturing ? "Recording" : voice.speaking ? "Speaking" : voice.active ? "Voice on" : "";
+  indicator.dataset.active = String(Boolean(voice.capturing || voice.speaking));
+  indicator.dataset.state = voice.capturing ? "capturing" : voice.speaking ? "speaking" : voice.active ? "active" : "idle";
+  if (streaming) {
+    indicator.title = voice.provider && voice.provider !== "local"
+      ? `Voice provider: ${voice.provider}${voice.cloudConsent ? " (cloud consent on)" : ""}`
+      : "On-device voice";
+  }
+  button.setAttribute("aria-pressed", String(Boolean(voice.capturing)));
+  button.title = voice.capturing ? "Release to stop talking" : "Push to talk";
+  const caption = String(voice.caption ?? "").trim();
+  captions.hidden = !caption;
+  captions.textContent = caption;
+};
+const updateVoice = (patch) => {
+  voiceState = { ...currentVoice(), ...patch };
+  renderVoice();
+  return post("/api/voice", patch).catch(() => {});
+};
+const startTalking = () => {
+  if (currentVoice().capturing) return;
+  updateVoice({ active: true, capturing: true, speaking: false, inputMode: "push_to_talk" });
+};
+const stopTalking = () => {
+  if (!currentVoice().capturing) return;
+  updateVoice({ capturing: false, speaking: false });
+};
+$("voice-btn").addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  startTalking();
+});
+window.addEventListener("pointerup", stopTalking);
+window.addEventListener("pointercancel", stopTalking);
+$("voice-btn").addEventListener("keydown", (e) => {
+  if (e.code !== "Space" && e.code !== "Enter") return;
+  e.preventDefault();
+  startTalking();
+});
+$("voice-btn").addEventListener("keyup", (e) => {
+  if (e.code !== "Space" && e.code !== "Enter") return;
+  e.preventDefault();
+  stopTalking();
+});
+$("voice-btn").addEventListener("click", (e) => {
+  if (e.detail !== 0) return;
+  if (currentVoice().capturing) stopTalking();
+  else startTalking();
+});
+
+$("steer-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("steer-input");
+  const text = input.value.trim();
+  if (!text) return;
+  try {
+    const res = await post("/api/steer", { text });
+    if (res.ok) input.value = "";
+  } catch { /* the next submit can try again */ }
+});
+
+// Optional host-mode frame stream: draw frames onto its own canvas and ack each
+// one so the server can keep latest-frame-wins backpressure accurate. Container
+// mode keeps noVNC and never connects here.
+const FRAME_MAGIC = 0x52414631;
+const FRAME_HEADER_BYTES = 24;
+let hostStream = null;
+let hostStreamRetry = null;
+let hostFrameSeen = false;
+const setStreamLatency = (latencyMs) => {
+  const indicator = $("stream-latency");
+  if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+    indicator.textContent = `${Math.round(latencyMs)} ms`;
+    indicator.hidden = false;
+  } else {
+    indicator.textContent = "";
+    indicator.hidden = true;
+  }
+};
+const sendFrameAck = (ws, seq, latencyMs) => {
+  if (!Number.isFinite(Number(seq)) || ws.readyState !== 1) return;
+  try {
+    ws.send(JSON.stringify({
+      type: "frame.ack",
+      seq: Number(seq),
+      receivedAtMs: Date.now(),
+      ...(Number.isFinite(latencyMs) ? { latencyMs: Math.max(0, Math.round(latencyMs)) } : {}),
+    }));
+  } catch { /* socket closing */ }
+};
+const finishHostFrame = (ws, seq, timestampMs, startedAt) => {
+  const latency = Number.isFinite(timestampMs) && timestampMs > 0
+    ? Math.max(0, Date.now() - timestampMs)
+    : Math.max(0, Date.now() - startedAt);
+  setStreamLatency(latency);
+  sendFrameAck(ws, seq, latency);
+};
+const drawHostBitmap = (canvas, ctx, source, width, height) => {
+  if (width && height) {
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+  } else {
+    if (canvas.width !== source.width) canvas.width = source.width;
+    if (canvas.height !== source.height) canvas.height = source.height;
+  }
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  if (!hostFrameSeen) {
+    hostFrameSeen = true;
+    canvas.hidden = false;
+  }
+};
+const handleHostFrame = (ws, data) => {
+  const startedAt = Date.now();
+  let seq = null;
+  let timestampMs = null;
+  let width = 0;
+  let height = 0;
+  let payloadBytes = null;
+  let json = null;
+  if (data instanceof ArrayBuffer) {
+    if (data.byteLength < FRAME_HEADER_BYTES) return;
+    const header = new DataView(data);
+    if (header.getUint32(0) !== FRAME_MAGIC) return;
+    const kind = header.getUint8(4);
+    if (kind === 3) return;
+    width = header.getUint16(6);
+    height = header.getUint16(8);
+    seq = header.getUint32(12);
+    const stamp = Number(header.getBigUint64(16));
+    timestampMs = Number.isFinite(stamp) && stamp > 0 ? stamp : null;
+    payloadBytes = new Uint8Array(data, FRAME_HEADER_BYTES);
+    if (payloadBytes.length && payloadBytes[0] === 0x7b) {
+      try { json = JSON.parse(new TextDecoder().decode(payloadBytes)); } catch { /* raw image bytes */ }
+    }
+  } else if (typeof data === "string") {
+    try {
+      json = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (json?.type === "frame.ack") return;
+    seq = Number(json?.seq);
+    timestampMs = Number(json?.timestampMs);
+    if (!Number.isFinite(timestampMs) || timestampMs <= 0) timestampMs = null;
+    width = Number(json?.width) || 0;
+    height = Number(json?.height) || 0;
+  } else {
+    return;
+  }
+  if (!Number.isFinite(Number(seq))) return;
+  const canvas = $("host-canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return finishHostFrame(ws, seq, timestampMs, startedAt);
+  const drawSource = (image, sourceWidth, sourceHeight) => {
+    drawHostBitmap(canvas, ctx, image, width || sourceWidth, height || sourceHeight);
+    finishHostFrame(ws, seq, timestampMs, startedAt);
+  };
+  let imageBytes = payloadBytes && !json ? payloadBytes : null;
+  if (json?.fullFrame) {
+    const source = typeof json.fullFrame === "string"
+      ? (json.fullFrame.startsWith("data:") ? json.fullFrame : `data:image/jpeg;base64,${json.fullFrame}`)
+      : "";
+    if (source) {
+      const img = new Image();
+      img.onload = () => drawSource(img, img.width, img.height);
+      img.onerror = () => finishHostFrame(ws, seq, timestampMs, startedAt);
+      img.src = source;
+      return;
+    }
+  }
+  if (imageBytes && imageBytes.length) {
+    const type = imageBytes[0] === 0x89 ? "image/png" : imageBytes[0] === 0xff && imageBytes[1] === 0xd8 ? "image/jpeg" : "image/webp";
+    const blob = new Blob([imageBytes], { type });
+    if (typeof createImageBitmap === "function") {
+      createImageBitmap(blob)
+        .then((bitmap) => {
+          drawSource(bitmap, bitmap.width, bitmap.height);
+          bitmap.close?.();
+        })
+        .catch(() => finishHostFrame(ws, seq, timestampMs, startedAt));
+    } else {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { drawSource(img, img.width, img.height); URL.revokeObjectURL(url); };
+      img.onerror = () => { URL.revokeObjectURL(url); finishHostFrame(ws, seq, timestampMs, startedAt); };
+      img.src = url;
+    }
+    return;
+  }
+  // Metadata-only frame: ack after processing so the host advances backpressure.
+  finishHostFrame(ws, seq, timestampMs, startedAt);
+};
+const ensureHostStream = () => {
+  if (hostStream || typeof WebSocket === "undefined") return;
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  let ws;
+  try {
+    ws = new WebSocket(`${scheme}://${location.host}/host-stream`);
+  } catch {
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  hostStream = ws;
+  ws.onmessage = (event) => {
+    try { handleHostFrame(ws, event.data); } catch { /* ignore malformed frames */ }
+  };
+  ws.onerror = () => { try { ws.close(); } catch { /* already closed */ } };
+  ws.onclose = () => {
+    if (hostStream === ws) hostStream = null;
+    if (view?.hostMode) {
+      clearTimeout(hostStreamRetry);
+      hostStreamRetry = setTimeout(ensureHostStream, 1500);
+    }
+  };
+};
+
 const showControlBar = (open) => { $("control-bar").hidden = !open; };
 const toggleControlBar = () => showControlBar($("control-bar").hidden);
 document.addEventListener("keydown", (e) => {
@@ -576,6 +815,7 @@ const render = () => {
     $("panic-btn").hidden = true;
     $("needs-you-panel").hidden = true;
     $("tutoring-badge").hidden = true;
+    renderVoice();
     return;
   }
   const { mode, turn, agent } = view;
@@ -624,6 +864,18 @@ const render = () => {
   renderStrictness();
   renderNeedsYou();
   renderTutoring();
+  renderVoice();
+  if (view.hostMode) {
+    ensureHostStream();
+  } else {
+    $("host-canvas").hidden = true;
+    hostFrameSeen = false;
+    if (hostStream) {
+      const old = hostStream;
+      hostStream = null;
+      try { old.close(); } catch { /* already closed */ }
+    }
+  }
   if (!turn) document.title = "Ridealong";
 };
 

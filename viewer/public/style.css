@@ -118,6 +118,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: roun
 .badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px; border-radius: var(--r-pill); background: var(--tray); color: var(--body);
   font-size: 12px; font-weight: 500; letter-spacing: .01em; white-space: nowrap; box-shadow: inset 0 0 0 1px rgba(10,12,16,.18); }
 .tutoring-badge { flex: none; margin-left: 2px; color: var(--ink); }
+.voice-indicator { flex: none; color: var(--ink); }
+.voice-indicator::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.voice-indicator[data-active="true"]::before { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent); }
+.voice-indicator[data-state="speaking"]::before { background: var(--accent); }
 
 
 /* Session picker */
@@ -203,6 +207,7 @@ body.turn #screen canvas { box-shadow: 0 0 0 2px rgba(255,255,255,.85), 0 0 0 6p
 
 .icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--body); transition: background 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease); }
 .icon:hover, .icon[aria-expanded="true"] { background: var(--tray); color: var(--ink); }
+#voice-btn[aria-pressed="true"] { background: var(--tray); color: var(--accent); box-shadow: var(--highlight), var(--hairline), var(--lift-1); }
 .icon svg { width: 16px; height: 16px; }
 .icon.small { width: 32px; height: 32px; }
 .icon.small svg { width: 15px; height: 15px; }
@@ -213,6 +218,21 @@ main { position: relative; flex: 1; min-width: 0; padding: 0; border-radius: var
 #screen { position: relative; width: 100%; height: 100%; overflow: visible; border-radius: 12px; }
 #screen > div { position: absolute; inset: 0; border-radius: 12px; overflow: visible !important; }
 #screen canvas { border-radius: 12px; overflow: hidden; box-shadow: var(--hairline), var(--lift-3); }
+#host-canvas { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; border-radius: 12px; overflow: hidden;
+  background: var(--page); box-shadow: var(--hairline), var(--lift-3); pointer-events: none; }
+/* Compact mid-task steering capsule and live captions, floating over the screen. */
+.steer { position: absolute; left: 12px; bottom: 12px; z-index: 3; display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 6px 0 0;
+  border-radius: var(--r-pill); background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  box-shadow: var(--highlight), var(--hairline), var(--lift-2); }
+.steer input { width: min(190px, 34vw); height: 32px; padding: 0 12px; border: 0; border-radius: var(--r-pill); background: var(--tray); color: var(--ink);
+  font: inherit; font-size: 13px; box-shadow: var(--hairline); transition: box-shadow 120ms var(--ease), background 120ms var(--ease); }
+.steer input::placeholder { color: var(--quiet); }
+.steer input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.steer .ghost { height: 28px; padding: 0 12px; font-size: 12.5px; box-shadow: var(--highlight), var(--hairline), var(--lift-1); }
+.live-captions { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 3; max-width: min(720px, calc(100% - 24px)); padding: 8px 16px;
+  border-radius: var(--r-pill); background: var(--glass-float); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  box-shadow: var(--highlight), var(--hairline), var(--lift-2); color: var(--ink); font-size: 13px; line-height: 19px; text-align: center;
+  overflow-wrap: anywhere; animation: rise-in 220ms var(--ease); }
 .notice { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2; display: flex; align-items: center; justify-content: center; height: 40px; padding: 0 16px; border-radius: var(--r-pill); color: var(--quiet); font-size: 13px; pointer-events: none;
   background: var(--glass-float); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--highlight), var(--hairline), var(--lift-1); }
 
@@ -386,6 +406,8 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 .foot .dot.live { background: #3fa873; }
 .foot .size { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .foot #connection { color: var(--body); }
+#stream-latency:not(:empty) + #size:not(:empty)::before,
+#stream-latency:not(:empty) + #size:empty + #ping:not(:empty)::before { content: " · "; }
 #size:not(:empty) + #ping:not(:empty)::before { content: " · "; }
 .foot .stale { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--body); }
 .about { margin: 0; padding-top: 18px; color: var(--quiet); font-size: 12px; }
@@ -395,10 +417,10 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 .foot .size + .link { margin-left: 0; }
 
 @supports not (backdrop-filter: blur(1px)) {
-  .bar, .nudge, .ghost, .picker-button, .panic, .human-banner, .panel, .picker-list, .turn-banner, .takeover, .notice, .typer, .in-control .typer, .needs-you, .control-bar { background: var(--card); }
+  .bar, .nudge, .ghost, .picker-button, .panic, .human-banner, .panel, .picker-list, .turn-banner, .takeover, .notice, .typer, .in-control .typer, .needs-you, .control-bar, .steer, .live-captions { background: var(--card); }
 }
 @media (prefers-reduced-transparency: reduce) {
-  .bar, .nudge, .ghost, .picker-button, .panic, .human-banner, .panel, .picker-list, .turn-banner, .takeover, .notice, .typer, .in-control .typer, .needs-you, .control-bar { background: var(--card); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .bar, .nudge, .ghost, .picker-button, .panic, .human-banner, .panel, .picker-list, .turn-banner, .takeover, .notice, .typer, .in-control .typer, .needs-you, .control-bar, .steer, .live-captions { background: var(--card); -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 
 /* Tablet and phone: the panel floats over the screen as a full-height glass sheet. */
@@ -471,6 +493,9 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
   .icon, .icon.small { width: 40px; height: 40px; }
   .picker-button, .segments button, .segments.compact button, .tabs.segments button, .filters button, .ghost, .takeover button, .keys .ghost, .panic, .human-banner .ghost, .control-bar .ghost, .control-bar .panic { height: 40px; }
   .needs-you-actions .ghost, .needs-you-actions .primary { height: 36px; }
+  .steer { height: 46px; }
+  .steer input, .steer .ghost { height: 36px; }
+  .in-control .steer { bottom: 72px; }
   .link { display: inline-flex; align-items: center; min-height: 40px; }
   .step.more button { display: inline-flex; align-items: center; min-height: 40px; }
   summary { min-height: 40px; }

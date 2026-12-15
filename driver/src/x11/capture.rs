@@ -4,7 +4,8 @@ use super::{connection_error, reply_error, X11Backend};
 use crate::session::{DriverError, Rect};
 
 impl X11Backend {
-    pub fn screenshot_png(
+    /// Capture the root window (or a window/region) as tightly packed RGBA8.
+    pub fn capture_rgba(
         &mut self,
         window_id: Option<u32>,
         region: Option<Rect>,
@@ -112,6 +113,16 @@ impl X11Backend {
             self.scanline_pad,
             self.lsb_order,
         )?;
+
+        Ok((width, height, rgba))
+    }
+
+    pub fn screenshot_png(
+        &mut self,
+        window_id: Option<u32>,
+        region: Option<Rect>,
+    ) -> Result<(u32, u32, Vec<u8>), DriverError> {
+        let (width, height, rgba) = self.capture_rgba(window_id, region)?;
 
         let mut output = Vec::new();
         {

@@ -116,6 +116,22 @@ const createDefaultHandler = () => {
         return { ok: true, method: params.method || "keyboard", text: params.text, leaseToken: params.leaseToken };
       case "key":
         return { ok: true, key: params.key, durationMs: params.durationMs, leaseToken: params.leaseToken };
+      case "actions_batch":
+        return {
+          ok: true,
+          completed: Array.isArray(params.actions) ? params.actions.length : 0,
+          actions: params.actions,
+          leaseToken: params.leaseToken,
+        };
+      case "wait_for_change":
+        return {
+          changed: true,
+          seq: (Number(params.sinceSeq) || 0) + 1,
+          changedPixels: params.minChangedPixels ?? 42,
+          timeoutMs: params.timeoutMs,
+          pollMs: params.pollMs,
+          leaseToken: params.leaseToken,
+        };
       case "windows":
         return { windows: [{ id: "0x1", title: "Terminal", active: true }, { id: "0x2", title: "Files", active: false }] };
       case "focus_window":
@@ -432,7 +448,7 @@ test("desktop tools expose capabilities, screenshot, snapshot and window lists",
 
   assert.ok(isDesktopTool("desktop_click"));
   assert.ok(!isDesktopTool("browser_click"));
-  assert.equal(DESKTOP_TOOLS.length, 22);
+  assert.equal(DESKTOP_TOOLS.length, 25);
   assert.deepEqual(
     DESKTOP_TOOLS.map((tool) => tool.name).sort(),
     [
@@ -440,8 +456,8 @@ test("desktop tools expose capabilities, screenshot, snapshot and window lists",
       "desktop_double_click", "desktop_right_click", "desktop_move", "desktop_drag",
       "desktop_scroll", "desktop_type", "desktop_key", "desktop_windows", "desktop_focus",
       "desktop_close_window", "desktop_launch", "desktop_clipboard", "desktop_wait",
-      "desktop_handover", "desktop_annotate", "desktop_explain", "desktop_stop",
-      "ridealong_handover",
+      "desktop_actions", "desktop_wait_for_change", "desktop_handover", "desktop_annotate",
+      "desktop_explain", "desktop_stop", "ridealong_handover", "ridealong_steer",
     ].sort(),
   );
 
@@ -718,6 +734,7 @@ test("desktop_explain enters tutoring mode, blocks mutating input and allows ann
   const inputCalls = () => fake.calls.filter((call) => INPUT_METHODS.includes(call.method)).length;
   const beforeInputs = inputCalls();
   const mutating = [
+    ["desktop_actions", { sessionId: "sess-tutor", actions: [{ type: "click", x: 1, y: 2 }] }],
     ["desktop_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
     ["desktop_double_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
     ["desktop_right_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
@@ -753,6 +770,11 @@ test("desktop_explain enters tutoring mode, blocks mutating input and allows ann
   assert.equal(windows.windows.length, 2);
   const waited = parseToolJson(await handle("desktop_wait", { ms: 0 }));
   assert.equal(waited.waitedMs, 0);
+  const waitForChange = parseToolJson(await handle("desktop_wait_for_change", { sessionId: "sess-tutor", timeoutMs: 50 }));
+  assert.equal(waitForChange.changed, true);
+  const steered = parseToolJson(await handle("ridealong_steer", { sessionId: "sess-tutor" }));
+  assert.deepEqual(steered.messages, []);
+  assert.equal(steered.count, 0);
   const clipboard = parseToolJson(await handle("desktop_clipboard", { sessionId: "sess-tutor", action: "get" }));
   assert.equal(clipboard.text, "original clipboard");
 
@@ -1051,4 +1073,142 @@ test("desktop_launch denies invalid commands and reports immediate startup failu
   const record = ledger.read("fail-launch");
   assert.deepEqual(record.pids, []);
   assert.deepEqual(record.pgids, []);
+});
+
+test("desktop_actions validates and normalizes actions, attaches lease and blocks in tutoring mode", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter: {},
+    getLeaseToken: () => "lease-batch",
+  });
+
+  const result = parseToolJson(await handle("desktop_actions", {
+    sessionId: "sess-1",
+    actions: [
+      { type: "click", x: 12.4, y: 30.6 },
+      { type: "move", x: 5, y: 6, durationMs: 25 },
+      { type: "drag", from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, durationMs: 100 },
+      { type: "scroll", x: 10, y: 20, deltaX: -4, deltaY: 120 },
+      { type: "type", text: "hello", method: "keyboard" },
+      { type: "key", key: "Ctrl+Shift+T", durationMs: 10 },
+      { type: "wait", ms: 99999 },
+    ],
+  }));
+  assert.equal(result.ok, true);
+  assert.equal(result.completed, 7);
+  assert.equal(result.leaseToken, "lease-batch");
+  const batchCall = fake.findCalls("actions_batch")[0];
+  assert.equal(batchCall.params.sessionId, "sess-1");
+  assert.equal(batchCall.params.leaseToken, "lease-batch");
+  assert.deepEqual(batchCall.params.actions, [
+    { type: "click", x: 12, y: 31, button: "left", clickCount: 1 },
+    { type: "move", x: 5, y: 6, durationMs: 25 },
+    { type: "drag", fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 100 },
+    { type: "scroll", x: 10, y: 20, deltaX: -4, deltaY: 120 },
+    { type: "type", text: "hello", method: "keyboard" },
+    { type: "key", key: "ctrl+shift+t", durationMs: 10 },
+    { type: "wait", ms: 5000 },
+  ]);
+
+  const beforeInvalid = fake.calls.length;
+  for (const bad of [
+    { sessionId: "sess-1", actions: [] },
+    { sessionId: "sess-1", actions: Array.from({ length: 65 }, () => ({ type: "wait", ms: 0 })) },
+    { sessionId: "sess-1", actions: [{ type: "explode" }] },
+    { sessionId: "sess-1", actions: [{ type: "click", x: -1, y: 2 }] },
+    { sessionId: "sess-1", actions: [{ type: "key", key: "not-a-key" }] },
+    { sessionId: "sess-1", actions: [{ type: "wait", ms: "later" }] },
+  ]) {
+    await assert.rejects(
+      handle("desktop_actions", bad),
+      (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+    );
+  }
+  assert.equal(fake.calls.length, beforeInvalid, "invalid batches fail before calling the driver");
+
+  await handle("desktop_explain", { sessionId: "sess-tutor", enabled: true });
+  const beforeTutor = fake.calls.length;
+  await assert.rejects(
+    handle("desktop_actions", { sessionId: "sess-tutor", actions: [{ type: "click", x: 1, y: 2 }] }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.CONTROL_LOCKED,
+  );
+  assert.equal(fake.calls.length, beforeTutor, "tutoring mode blocks desktop_actions before any RPC");
+});
+
+test("desktop_wait_for_change validates timing options and calls wait_for_change", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const handle = createDesktopToolHandler({ driver: client, adapter: {}, getLeaseToken: () => "lease" });
+
+  const defaults = parseToolJson(await handle("desktop_wait_for_change", { sessionId: "sess-1" }));
+  assert.equal(defaults.changed, true);
+  assert.equal(defaults.timeoutMs, 3000);
+  assert.equal(defaults.pollMs, 100);
+  const firstCall = fake.findCalls("wait_for_change")[0];
+  assert.deepEqual(firstCall.params, { sessionId: "sess-1", timeoutMs: 3000, pollMs: 100 });
+
+  const custom = parseToolJson(await handle("desktop_wait_for_change", {
+    sessionId: "sess-1",
+    sinceSeq: 5,
+    timeoutMs: 1200,
+    pollMs: 50,
+    minChangedPixels: 64,
+  }));
+  assert.equal(custom.seq, 6);
+  assert.equal(custom.changedPixels, 64);
+  const secondCall = fake.findCalls("wait_for_change")[1];
+  assert.deepEqual(secondCall.params, {
+    sessionId: "sess-1",
+    sinceSeq: 5,
+    timeoutMs: 1200,
+    pollMs: 50,
+    minChangedPixels: 64,
+  });
+
+  const beforeInvalid = fake.calls.length;
+  for (const bad of [
+    { sessionId: "sess-1", timeoutMs: 30001 },
+    { sessionId: "sess-1", timeoutMs: -1 },
+    { sessionId: "sess-1", pollMs: 10 },
+    { sessionId: "sess-1", pollMs: 2001 },
+    { sessionId: "sess-1", sinceSeq: -2 },
+    { sessionId: "sess-1", minChangedPixels: -1 },
+  ]) {
+    await assert.rejects(
+      handle("desktop_wait_for_change", bad),
+      (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+    );
+  }
+  assert.equal(fake.calls.length, beforeInvalid, "invalid wait options fail before calling the driver");
+});
+
+test("ridealong_steer reads and drains queued human steering messages", async (t) => {
+  const queue = [
+    { id: "s1", sessionId: "sess-1", text: "Click Settings instead", createdAt: 1 },
+    { id: "s2", sessionId: "sess-1", text: "Then open Privacy", createdAt: 2 },
+  ];
+  const calls = [];
+  const handle = createDesktopToolHandler({
+    driver: { request: async () => ({}) },
+    adapter: {},
+    onReadSteering: async (payload) => {
+      calls.push(payload);
+      const messages = queue.splice(0);
+      return { messages, count: messages.length };
+    },
+  });
+  const first = parseToolJson(await handle("ridealong_steer", { sessionId: "sess-1" }));
+  assert.equal(first.count, 2);
+  assert.equal(first.messages.length, 2);
+  assert.equal(first.messages[0].text, "Click Settings instead");
+  assert.deepEqual(calls, [{ sessionId: "sess-1" }]);
+  const second = parseToolJson(await handle("ridealong_steer", { sessionId: "sess-1" }));
+  assert.deepEqual(second.messages, []);
+  assert.equal(second.count, 0);
 });

@@ -745,6 +745,35 @@ const gate = async () => {
   return { ok: false, timeout: true };
 };
 
+const readSteeringMessages = async (sid) => {
+  if (!sid) return [];
+  try {
+    const response = await viewer(`/api/steer?sessionId=${encodeURIComponent(sid)}&drain=1`, { timeoutMs: 1500 });
+    return Array.isArray(response?.messages) ? response.messages : [];
+  } catch {
+    return [];
+  }
+};
+
+const steeringBlockText = (messages) => {
+  const lines = (Array.isArray(messages) ? messages : [])
+    .map((message) => (typeof message === "string" ? message : typeof message?.text === "string" ? message.text : ""))
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return "";
+  return `\n[Human steering]\n${lines.map((line) => `- ${line}`).join("\n")}`;
+};
+
+const appendPendingSteering = async (result) => {
+  const sid = sessionId ?? (session ? await session.catch(() => null) : null);
+  const messages = await readSteeringMessages(sid);
+  const block = steeringBlockText(messages);
+  if (!block || !result) return result;
+  if (!Array.isArray(result.content)) result.content = [];
+  result.content.push({ type: "text", text: block });
+  return result;
+};
+
 // Desktop tools share this session and its cleanup, but never open a Brave tab.
 // The Unix-socket driver client connects lazily on the first desktop_* call.
 let desktopClient = null;
@@ -795,6 +824,20 @@ const ensureDesktop = () => {
       if (result.timedOut) return { handedOver: false, timedOut: true, reason, message: `Nobody handed control back within ${HANDOVER_MINUTES} minutes. Ask in chat instead of retrying.` };
       if (result.blocked) return { handedOver: false, blocked: true, reason, message: "The human said no. Ask them in chat how they want to go on." };
       return { handedOver: true, reason, message: "The human handed control back. Take a new desktop_snapshot before continuing: the screen has probably changed." };
+    },
+    onReadSteering: async ({ sessionId: requested } = {}) => {
+      const sid = typeof requested === "string" && requested ? requested : sessionId;
+      if (!sid) return { messages: [], count: 0 };
+      try {
+        const response = await viewer(`/api/steer?sessionId=${encodeURIComponent(sid)}&drain=1`, { timeoutMs: 1500 });
+        const messages = Array.isArray(response?.messages) ? response.messages : [];
+        const count = Number.isFinite(Number(response?.count))
+          ? Math.max(0, Math.trunc(Number(response.count)))
+          : messages.length;
+        return { messages, count };
+      } catch {
+        return { messages: [], count: 0 };
+      }
     },
   });
 };
@@ -862,13 +905,20 @@ const DESKTOP_LABELS = {
   desktop_launch: (a) => `Opening ${short(a.app)}`,
   desktop_clipboard: (a) => (a.action === "get" ? "Reading the clipboard" : "Setting the clipboard"),
   desktop_wait: () => "Waiting",
+  desktop_actions: (a) => `Running ${Array.isArray(a.actions) ? a.actions.length : 0} desktop actions`,
+  desktop_wait_for_change: () => "Waiting for the desktop to change",
   desktop_handover: () => "Waiting for you",
   desktop_annotate: () => "Annotating the screen",
   desktop_explain: (a) => (a.enabled === false ? "Leaving tutoring mode" : "Tutoring mode"),
   desktop_stop: () => "Stopping",
   ridealong_handover: () => "Waiting for you",
+  ridealong_steer: () => "Checking steering",
 };
-const DESKTOP_QUIET = new Set(["desktop_screenshot", "desktop_snapshot", "desktop_wait", "desktop_annotate"]);
+const DESKTOP_QUIET = new Set([
+  "desktop_screenshot", "desktop_snapshot", "desktop_wait", "desktop_annotate",
+  "desktop_wait_for_change", "ridealong_steer",
+]);
+const isMutatingDesktopTool = (name) => MUTATING_DESKTOP_TOOLS.has(name) || name === "desktop_actions";
 
 // Point at the element first, so the cursor arrives before the click does.
 const glideTo = async (args, text) => {
@@ -1118,12 +1168,45 @@ const requestPolicyApproval = async (evalResult, { name, args }) => {
   return { decision: "timeout" };
 };
 
+const ACTION_POLICY_TOOLS = Object.freeze({
+  click: "desktop_click",
+  move: "desktop_move",
+  drag: "desktop_drag",
+  scroll: "desktop_scroll",
+  type: "desktop_type",
+  key: "desktop_key",
+  wait: "desktop_wait",
+});
+
+const checkPolicyDecision = async (evalResult, { sid, name, args }) => {
+  if (evalResult.decision === "deny") {
+    return `policy_denied: ${evalResult.reason}`;
+  }
+  if (evalResult.decision === "pause") {
+    const answer = await requestPolicyApproval(evalResult, { name, args });
+    const decision = String(answer?.decision || "").toLowerCase();
+    if (decision === "allow" || decision === "allow_session") {
+      policyEngine.recordApproval({
+        sessionId: sid ?? "",
+        signature: evalResult.signature,
+        scope: decision === "allow_session" ? "session" : "ttl",
+      });
+      return null;
+    }
+    if (decision === "timeout") {
+      return "policy_timeout: Nobody approved this action in time. Ask the human in chat before trying again.";
+    }
+    return `policy_blocked: The human blocked or stopped this action (${evalResult.primaryClass || "policy"}). Ask them in chat how they want to go on.`;
+  }
+  return null;
+};
+
 const handleDesktopToolCall = async (msg, args) => {
   const { name } = msg.params;
   if (!DESKTOP_ENABLED) return replyError(msg, "Desktop tools are disabled in this session (RIDEALONG_DESKTOP=0).");
   await register();
   const readOnlyClipboard = name === "desktop_clipboard" && args.action === "get";
-  if (MUTATING_DESKTOP_TOOLS.has(name)) {
+  if (isMutatingDesktopTool(name)) {
     const gated = await gate();
     if (!gated.ok) {
       if (gated.pause) return replyError(msg, pauseMessage(gated.pause));
@@ -1131,50 +1214,64 @@ const handleDesktopToolCall = async (msg, args) => {
     }
     await desktopLease();
   }
-  if (MUTATING_DESKTOP_TOOLS.has(name) && !readOnlyClipboard) {
+  if (isMutatingDesktopTool(name) && !readOnlyClipboard) {
     const sid = sessionId;
     const tutoring = Boolean(sid && isTutoringSession(sid));
-    const evalResult = await policyEngine.evaluate({
-      sessionId: sid ?? "",
-      tool: name,
-      args,
-      app: args?.app,
-      windowTitle: typeof args?.windowTitle === "string" ? args.windowTitle : "",
-      mode: HOST_MODE ? "host" : "container",
-      isMutating: true,
-      tutoring,
-    });
-    if (evalResult.decision === "deny") {
-      return replyError(msg, `policy_denied: ${evalResult.reason}`);
-    }
-    if (evalResult.decision === "pause") {
-      const answer = await requestPolicyApproval(evalResult, { name, args });
-      const decision = String(answer?.decision || "").toLowerCase();
-      if (decision === "allow" || decision === "allow_session") {
-        policyEngine.recordApproval({
+    if (name === "desktop_actions") {
+      const actions = Array.isArray(args?.actions) ? args.actions : [];
+      for (const action of actions) {
+        const type = typeof action?.type === "string" ? action.type : "";
+        const policyTool = ACTION_POLICY_TOOLS[type] ?? "desktop_actions";
+        const evalResult = await policyEngine.evaluate({
           sessionId: sid ?? "",
-          signature: evalResult.signature,
-          scope: decision === "allow_session" ? "session" : "ttl",
+          tool: policyTool,
+          args: action,
+          app: typeof args?.app === "string" ? args.app : (typeof action?.app === "string" ? action.app : undefined),
+          windowTitle: typeof args?.windowTitle === "string" ? args.windowTitle : "",
+          mode: HOST_MODE ? "host" : "container",
+          isMutating: type !== "wait",
+          tutoring,
         });
-      } else if (decision === "timeout") {
-        return replyError(msg, "policy_timeout: Nobody approved this action in time. Ask the human in chat before trying again.");
-      } else {
-        return replyError(msg, `policy_blocked: The human blocked or stopped this action (${evalResult.primaryClass || "policy"}). Ask them in chat how they want to go on.`);
+        const refused = await checkPolicyDecision(evalResult, {
+          sid,
+          name: "desktop_actions",
+          args: {
+            ...action,
+            ...(typeof args?.app === "string" ? { app: args.app } : {}),
+          },
+        });
+        if (refused) return replyError(msg, refused);
       }
+    } else {
+      const evalResult = await policyEngine.evaluate({
+        sessionId: sid ?? "",
+        tool: name,
+        args,
+        app: args?.app,
+        windowTitle: typeof args?.windowTitle === "string" ? args.windowTitle : "",
+        mode: HOST_MODE ? "host" : "container",
+        isMutating: true,
+        tutoring,
+      });
+      const refused = await checkPolicyDecision(evalResult, { sid, name, args });
+      if (refused) return replyError(msg, refused);
     }
   }
   ensureDesktop();
-  if (name !== "desktop_handover" && name !== "ridealong_handover") desktopUsed = true;
+  if (name !== "desktop_handover" && name !== "ridealong_handover" && name !== "ridealong_steer") desktopUsed = true;
   const text = DESKTOP_LABELS[name]?.(args);
   if (text) await report(text, DESKTOP_QUIET.has(name));
   const sid = sessionId;
   const callArgs = sid ? { ...args, sessionId: args.sessionId ?? sid } : args;
   const leaseToken = desktopLeaseToken;
   try {
-    const result = await desktopHandler(name, callArgs, { sessionId: sid, leaseToken });
-    toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result: hostContent(result) }));
+    const result = hostContent(await desktopHandler(name, callArgs, { sessionId: sid, leaseToken }));
+    if (name !== "ridealong_steer") await appendPendingSteering(result);
+    toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result }));
   } catch (err) {
-    replyError(msg, desktopErrorText(err));
+    const result = { isError: true, content: [{ type: "text", text: desktopErrorText(err) }] };
+    if (name !== "ridealong_steer") await appendPendingSteering(result);
+    toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result }));
   }
 };
 

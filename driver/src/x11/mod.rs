@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod clipboard;
+pub mod damage;
 pub mod input;
 pub mod raw_input;
 pub mod windows;

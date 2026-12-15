@@ -1,6 +1,9 @@
 mod atspi;
+mod audio;
+mod capture;
 mod evdev;
 mod init;
+mod input;
 mod keeper;
 mod overlay;
 mod panic;

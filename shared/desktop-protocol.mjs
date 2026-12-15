@@ -62,6 +62,10 @@ export const DESKTOP_METHODS = Object.freeze([
   "overlay_cursor",
   "overlay_status",
   "overlay_bar",
+  "frame_delta",
+  "wait_for_change",
+  "actions_batch",
+  "audio_status",
 ]);
 
 const KNOWN_ERROR_CODES = new Set(Object.values(DESKTOP_ERROR));

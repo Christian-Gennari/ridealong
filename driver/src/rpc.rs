@@ -13,13 +13,17 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use crate::atspi;
+use crate::audio;
+use crate::capture::{FrameDeltaResult, FrameStreamState};
 use crate::evdev;
+use crate::input::actions::{execute_batch, parse_batch_actions, BatchAction, BatchContext};
 use crate::overlay::mask::{normalize_color, OverlayCursor, DEFAULT_COLOR};
 use crate::overlay::wayland::wayland_layer_shell_supported;
 use crate::overlay::{parse_annotation_value, OverlayManager};
 use crate::panic::{HumanReleaseCallback, PanicController};
 use crate::session::{DriverError, HeldRelease, Rect, SessionManager, SnapshotRef};
 use crate::wayland;
+use crate::x11::damage::{compute_dirty_tiles, TileDiff};
 use crate::x11::raw_input::RawInputMonitor;
 use crate::x11::input::{
     button_code, button_name, char_to_keysym, named_key_to_keysym, KEYSYM_ALT_L, KEYSYM_ALT_R,
@@ -141,6 +145,7 @@ struct Shared {
     sessions: Arc<Mutex<SessionManager>>,
     x11: Mutex<X11Backend>,
     overlay: Mutex<OverlayManager>,
+    frame_stream: Mutex<FrameStreamState>,
     panic: Arc<PanicController>,
     input_monitor: Mutex<Value>,
     shutting_down: AtomicBool,
@@ -163,6 +168,13 @@ fn lock_x11(shared: &Shared) -> MutexGuard<'_, X11Backend> {
 fn lock_overlay(shared: &Shared) -> MutexGuard<'_, OverlayManager> {
     shared
         .overlay
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_frame_stream(shared: &Shared) -> MutexGuard<'_, FrameStreamState> {
+    shared
+        .frame_stream
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -339,6 +351,7 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         sessions: Arc::new(Mutex::new(SessionManager::new())),
         x11: Mutex::new(x11),
         overlay: Mutex::new(OverlayManager::new(&options.display, &backend)),
+        frame_stream: Mutex::new(FrameStreamState::new()),
         panic: Arc::new(PanicController::new()),
         input_monitor: Mutex::new(json!({
             "enabled": false,
@@ -696,6 +709,10 @@ fn dispatch_method(shared: &Shared, method: &str, params: &Map<String, Value>) -
         "overlay_cursor" => method_overlay_cursor(shared, params),
         "overlay_status" => method_overlay_status(shared, params),
         "overlay_bar" => method_overlay_bar(shared, params),
+        "frame_delta" => method_frame_delta(shared, params),
+        "wait_for_change" => method_wait_for_change(shared, params),
+        "actions_batch" => method_actions_batch(shared, params),
+        "audio_status" => method_audio_status(shared, params),
         other => {
             return Err(RpcError::MethodNotFound(format!(
                 "unknown method '{other}'"
@@ -1006,6 +1023,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         wayland_layer_shell_supported(&shared.compositor)
     };
     let atspi_available = atspi::is_available();
+    let audio_status = audio::AudioStatus::probe();
     let status = shared.panic.snapshot();
     Ok(json!({
         "backend": shared.backend,
@@ -1016,6 +1034,9 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "xtest": xtest,
         "xshm": xshm,
         "overlay": overlay_available,
+        "frameDelta": true,
+        "actionsBatch": true,
+        "audio": audio_status.available,
         "hostMode": shared.host_mode,
         "humanActive": status.get("humanActive").cloned().unwrap_or(Value::Bool(false)),
         "panicActive": status.get("panicActive").cloned().unwrap_or(Value::Bool(false)),
@@ -2322,6 +2343,450 @@ fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Resul
         "releasedButtons": released_buttons,
         "overlayActive": overlay_active
     }))
+}
+
+fn capture_screen_rgba(
+    shared: &Shared,
+    window_id: Option<u32>,
+    region: Option<Rect>,
+    include_overlay: bool,
+) -> Result<(u32, u32, Vec<u8>), DriverError> {
+    if include_overlay {
+        let mut x11 = lock_x11(shared);
+        x11.capture_rgba(window_id, region)
+    } else {
+        let mut overlay = lock_overlay(shared);
+        let guard = overlay.begin_capture();
+        let result = {
+            let mut x11 = lock_x11(shared);
+            x11.capture_rgba(window_id, region)
+        };
+        guard.release();
+        drop(overlay);
+        result
+    }
+}
+
+fn tile_diffs_to_json(diffs: &[TileDiff]) -> Value {
+    Value::Array(
+        diffs
+            .iter()
+            .map(|tile| {
+                json!({
+                    "x": tile.x,
+                    "y": tile.y,
+                    "width": tile.width,
+                    "height": tile.height,
+                    "changedPixels": tile.changed_pixels,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn frame_delta_result_to_json(result: FrameDeltaResult) -> Value {
+    let tiles: Vec<Value> = result
+        .tiles
+        .iter()
+        .map(|tile| {
+            let data = base64::engine::general_purpose::STANDARD.encode(&tile.data);
+            json!({
+                "x": tile.x,
+                "y": tile.y,
+                "width": tile.width,
+                "height": tile.height,
+                "changedPixels": tile.changed_pixels,
+                "mimeType": tile.mime_type,
+                "data": data,
+            })
+        })
+        .collect();
+    let mut value = json!({
+        "type": if result.keyframe { "frame.keyframe" } else { "frame.delta" },
+        "seq": result.seq,
+        "keyframe": result.keyframe,
+        "changed": result.changed,
+        "width": result.width,
+        "height": result.height,
+        "timestampMs": result.timestamp_ms,
+        "damageRects": tile_diffs_to_json(&result.damage_rects),
+        "tiles": tiles,
+    });
+    if let Some(png) = &result.full_frame_png {
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        value["fullFrame"] = Value::String(data.clone());
+        value["fullFramePng"] = Value::String(data);
+        value["fullFrameMimeType"] = json!("image/png");
+    }
+    value
+}
+
+fn method_frame_delta(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = opt_string(params, "sessionId")?;
+    let since_seq = opt_u64(params, "sinceSeq")?;
+    let force_keyframe = opt_bool(params, "keyframe", false)?;
+    let tile_size = match opt_u32(params, "tileSize")? {
+        None => 128,
+        Some(0) => return Err(invalid_args("parameter 'tileSize' must be positive")),
+        Some(value) => value,
+    };
+    let include_overlay = opt_bool(params, "includeOverlay", false)?;
+    let (width, height, rgba) = capture_screen_rgba(shared, None, None, include_overlay)?;
+    let result = {
+        let mut stream = lock_frame_stream(shared);
+        stream.push_frame(width, height, rgba, tile_size, force_keyframe, since_seq)?
+    };
+    Ok(frame_delta_result_to_json(result))
+}
+
+fn method_wait_for_change(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let _session_id = opt_string(params, "sessionId")?;
+    let since_seq = opt_u64(params, "sinceSeq")?;
+    let timeout_ms = opt_u64(params, "timeoutMs")?.unwrap_or(3000).min(30_000);
+    let poll_ms = opt_u64(params, "pollMs")?.unwrap_or(100).max(25);
+    let min_changed_pixels = opt_u64(params, "minChangedPixels")?.unwrap_or(1).max(1);
+
+    let baseline = if let Some(since) = since_seq {
+        let stored = {
+            let stream = lock_frame_stream(shared);
+            stream
+                .frame(since)
+                .map(|frame| (frame.width, frame.height, frame.rgba.clone()))
+        };
+        match stored {
+            Some(frame) => frame,
+            None => capture_screen_rgba(shared, None, None, false)?,
+        }
+    } else {
+        capture_screen_rgba(shared, None, None, false)?
+    };
+    let (baseline_width, baseline_height, baseline_rgba) = baseline;
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(timeout_ms);
+
+    loop {
+        let (width, height, rgba) = capture_screen_rgba(shared, None, None, false)?;
+        let (changed_pixels, damage_rects) =
+            if width != baseline_width || height != baseline_height {
+                let total = width as u64 * height as u64;
+                (
+                    total,
+                    vec![TileDiff {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                        changed_pixels: total,
+                    }],
+                )
+            } else {
+                let tiles = compute_dirty_tiles(&baseline_rgba, &rgba, width, height, 128);
+                let total: u64 = tiles.iter().map(|tile| tile.changed_pixels).sum();
+                (total, tiles)
+            };
+
+        if changed_pixels >= min_changed_pixels {
+            let seq = lock_frame_stream(shared).latest_seq();
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(json!({
+                "changed": true,
+                "seq": seq,
+                "elapsedMs": elapsed_ms,
+                "changedPixels": changed_pixels,
+                "damageRects": tile_diffs_to_json(&damage_rects),
+            }));
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let seq = lock_frame_stream(shared).latest_seq();
+            let elapsed_ms = now.duration_since(start).as_millis() as u64;
+            return Ok(json!({
+                "changed": false,
+                "seq": seq,
+                "elapsedMs": elapsed_ms,
+                "changedPixels": changed_pixels,
+                "damageRects": tile_diffs_to_json(&damage_rects),
+            }));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let sleep = Duration::from_millis(poll_ms).min(remaining);
+        if !sleep.is_zero() {
+            thread::sleep(sleep);
+        }
+    }
+}
+
+fn method_audio_status(
+    _shared: &Shared,
+    _params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    serde_json::to_value(audio::AudioStatus::probe())
+        .map_err(|error| DriverError::Internal(error.to_string()))
+}
+
+struct RpcBatchContext<'a> {
+    shared: &'a Shared,
+    session_id: String,
+    lease_token: Option<String>,
+}
+
+impl RpcBatchContext<'_> {
+    fn base_params(&self) -> Map<String, Value> {
+        let mut params = Map::new();
+        params.insert(
+            "sessionId".to_string(),
+            Value::String(self.session_id.clone()),
+        );
+        if let Some(token) = &self.lease_token {
+            params.insert(
+                "leaseToken".to_string(),
+                Value::String(token.clone()),
+            );
+        }
+        params
+    }
+}
+
+impl BatchContext for RpcBatchContext<'_> {
+    fn ensure_active(&mut self) -> Result<(), DriverError> {
+        let sessions = lock_sessions(self.shared);
+        self.shared
+            .ensure_lease(&sessions, &self.session_id, self.lease_token.as_deref())
+    }
+
+    fn run_action(&mut self, action: &BatchAction) -> Result<Value, DriverError> {
+        let mut params = self.base_params();
+        match action {
+            BatchAction::Click {
+                x,
+                y,
+                ref_id,
+                button,
+                count,
+                modifiers,
+            } => {
+                if let Some(ref_id) = ref_id {
+                    params.insert("ref".to_string(), Value::String(ref_id.clone()));
+                } else {
+                    if let Some(x) = x {
+                        params.insert("x".to_string(), json!(x));
+                    }
+                    if let Some(y) = y {
+                        params.insert("y".to_string(), json!(y));
+                    }
+                }
+                params.insert("button".to_string(), Value::String(button.clone()));
+                params.insert("clickCount".to_string(), json!(count));
+                if !modifiers.is_empty() {
+                    params.insert("modifiers".to_string(), json!(modifiers));
+                }
+                method_click(self.shared, &params)
+            }
+            BatchAction::Move { x, y } => {
+                params.insert("x".to_string(), json!(x));
+                params.insert("y".to_string(), json!(y));
+                method_move(self.shared, &params)
+            }
+            BatchAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                steps,
+            } => {
+                params.insert("fromX".to_string(), json!(from_x));
+                params.insert("fromY".to_string(), json!(from_y));
+                params.insert("toX".to_string(), json!(to_x));
+                params.insert("toY".to_string(), json!(to_y));
+                params.insert("button".to_string(), Value::String(button.clone()));
+                params.insert("steps".to_string(), json!(steps));
+                method_drag(self.shared, &params)
+            }
+            BatchAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                if let (Some(x), Some(y)) = (x, y) {
+                    params.insert("x".to_string(), json!(x));
+                    params.insert("y".to_string(), json!(y));
+                }
+                params.insert("deltaX".to_string(), json!(delta_x));
+                params.insert("deltaY".to_string(), json!(delta_y));
+                method_scroll(self.shared, &params)
+            }
+            BatchAction::TypeText { text, method } => {
+                params.insert("text".to_string(), Value::String(text.clone()));
+                params.insert("method".to_string(), Value::String(method.clone()));
+                method_type_text(self.shared, &params)
+            }
+            BatchAction::Key {
+                key,
+                modifiers,
+                action,
+            } => {
+                params.insert("key".to_string(), Value::String(key.clone()));
+                if !modifiers.is_empty() {
+                    params.insert("modifiers".to_string(), json!(modifiers));
+                }
+                params.insert("action".to_string(), Value::String(action.clone()));
+                method_key(self.shared, &params)
+            }
+            BatchAction::Wait { .. } => Ok(json!({"ok": true})),
+        }
+    }
+
+    fn release_session_input(&mut self, session_id: &str) -> (Vec<String>, Vec<String>) {
+        let releases = {
+            let mut sessions = lock_sessions(self.shared);
+            let release = sessions.drain_session_input(session_id);
+            if release.is_empty() {
+                Vec::new()
+            } else {
+                vec![release]
+            }
+        };
+        if releases.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut x11 = lock_x11(self.shared);
+        perform_releases(&mut x11, &releases)
+    }
+}
+
+fn preflight_batch_actions(
+    x11: &X11Backend,
+    actions: &[BatchAction],
+) -> Result<(), DriverError> {
+    for (index, action) in actions.iter().enumerate() {
+        match action {
+            BatchAction::Click { modifiers, .. } => {
+                for modifier in modifiers {
+                    let keysym = named_key_to_keysym(modifier).ok_or_else(|| {
+                        invalid_args(format!(
+                            "actions[{index}] unknown modifier name '{modifier}'"
+                        ))
+                    })?;
+                    if x11.lookup_keysym(keysym).is_none() {
+                        return Err(DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] no keycode is mapped for modifier '{modifier}'"
+                        )));
+                    }
+                }
+            }
+            BatchAction::Key { key, modifiers, .. } => {
+                let keysym = named_key_to_keysym(key).ok_or_else(|| {
+                    invalid_args(format!("actions[{index}] unknown key name '{key}'"))
+                })?;
+                if x11.lookup_keysym(keysym).is_none() {
+                    return Err(DriverError::UnsupportedCapability(format!(
+                        "actions[{index}] no keycode is mapped for key '{key}'"
+                    )));
+                }
+                for modifier in modifiers {
+                    let keysym = named_key_to_keysym(modifier).ok_or_else(|| {
+                        invalid_args(format!(
+                            "actions[{index}] unknown modifier name '{modifier}'"
+                        ))
+                    })?;
+                    if x11.lookup_keysym(keysym).is_none() {
+                        return Err(DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] no keycode is mapped for modifier '{modifier}'"
+                        )));
+                    }
+                }
+            }
+            BatchAction::TypeText { text, method } => {
+                let characters: Vec<char> = text.chars().collect();
+                if method == "keyboard" {
+                    for character in characters {
+                        let keysym = char_to_keysym(character).ok_or_else(|| {
+                            DriverError::UnsupportedCapability(format!(
+                                "actions[{index}] cannot type character U+{:04X}",
+                                character as u32
+                            ))
+                        })?;
+                        if x11.lookup_keysym(keysym).is_none() {
+                            return Err(DriverError::UnsupportedCapability(format!(
+                                "actions[{index}] no keycode is mapped for character U+{:04X}",
+                                character as u32
+                            )));
+                        }
+                    }
+                } else {
+                    let needs_clipboard = method == "clipboard"
+                        || characters.iter().any(|character| {
+                            char_to_keysym(*character)
+                                .and_then(|keysym| x11.lookup_keysym(keysym))
+                                .is_none()
+                        });
+                    if needs_clipboard {
+                        if x11.lookup_keysym(KEYSYM_CONTROL_L).is_none() {
+                            return Err(DriverError::UnsupportedCapability(format!(
+                                "actions[{index}] no keycode is mapped for Control_L"
+                            )));
+                        }
+                        let v_keysym = char_to_keysym('v').ok_or_else(|| {
+                            DriverError::UnsupportedCapability(format!(
+                                "actions[{index}] cannot map 'v' for clipboard paste"
+                            ))
+                        })?;
+                        if x11.lookup_keysym(v_keysym).is_none() {
+                            return Err(DriverError::UnsupportedCapability(format!(
+                                "actions[{index}] no keycode is mapped for 'v'"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn method_actions_batch(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    let Some(raw_actions) = params.get("actions") else {
+        return Err(invalid_args("missing required array parameter 'actions'"));
+    };
+    let actions = parse_batch_actions(raw_actions)?;
+
+    let now = Instant::now();
+    {
+        let mut sessions = lock_sessions(shared);
+        for action in &actions {
+            if let BatchAction::Click {
+                ref_id: Some(ref_id),
+                ..
+            } = action
+            {
+                sessions.resolve_ref_entry(&session_id, ref_id, now)?;
+            }
+        }
+    }
+    {
+        let x11 = lock_x11(shared);
+        preflight_batch_actions(&x11, &actions)?;
+    }
+
+    let mut context = RpcBatchContext {
+        shared,
+        session_id: session_id.clone(),
+        lease_token,
+    };
+    Ok(execute_batch(&session_id, &actions, &mut context))
 }
 
 fn format_iso8601(time: SystemTime) -> String {

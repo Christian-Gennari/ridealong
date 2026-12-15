@@ -29,6 +29,7 @@
         <span class="what" id="what"></span>
       </div>
       <span class="badge tutoring-badge" id="tutoring-badge" title="Tutoring mode" hidden>Tutoring</span>
+      <span class="badge voice-indicator" id="voice-indicator" role="status" aria-live="polite" hidden></span>
     </div>
     <div class="picker" id="picker" hidden>
       <button class="picker-button" id="picker-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="picker-list">
@@ -44,6 +45,9 @@
         <button role="radio" data-mode="watch" title="Always locked. Just watch."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Watch</button>
         <button role="radio" data-mode="control" title="You use the browser. Agents wait until you release it."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 8-6 2-2 6z"/></svg>Control</button>
       </div>
+      <button class="icon voice" id="voice-btn" type="button" title="Push to talk" aria-label="Push to talk" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
       <button class="panic" id="panic-btn" title="Stop the agent" aria-label="Stop the agent" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
         <span>Stop</span>
@@ -89,6 +93,8 @@
   <div class="workspace">
     <main>
       <div id="screen"></div>
+      <canvas id="host-canvas" aria-label="Live desktop stream" hidden></canvas>
+      <div class="live-captions" id="live-captions" role="status" aria-live="polite" hidden></div>
       <section class="needs-you" id="needs-you-panel" aria-label="Needs you" hidden>
         <h2 class="needs-you-title">Needs you</h2>
         <ul id="needs-you-list"></ul>
@@ -101,6 +107,10 @@
       </form>
       <div class="takeover" id="brave-down" hidden><span>Brave isn't responding</span><button id="restart-brave">Restart Brave</button></div>
       <div class="takeover" id="takeover" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span id="takeover-text"></span><button id="take-control">Take control</button></div>
+      <form class="steer" id="steer-form">
+        <input id="steer-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="1000" placeholder="Steer the agent" aria-label="Steer the agent">
+        <button class="ghost" type="submit">Steer</button>
+      </form>
     </main>
 
     <aside class="panel" id="panel" hidden>
@@ -223,7 +233,7 @@
         <span class="dot" id="connection-dot"></span>
         <span id="connection">Connecting</span>
         <span class="stale" id="stale" hidden></span>
-        <span class="size"><span id="size"></span><span id="ping"></span></span>
+        <span class="size"><span id="stream-latency"></span><span id="size"></span><span id="ping"></span></span>
         <button class="link" id="reconnect">Reconnect</button>
       </footer>
     </aside>
