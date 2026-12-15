@@ -1,7 +1,12 @@
 mod atspi;
+mod evdev;
 mod init;
+mod keeper;
+mod panic;
 mod rpc;
 mod session;
+mod uinput;
+mod wayland;
 mod x11;
 
 use std::env;
@@ -10,17 +15,31 @@ use std::process;
 
 const TOP_USAGE: &str = "Usage:
   ridealong-desktop init [--registry-sock <path>] [--stop-timeout-ms <ms>] -- <cmd> [args...]
-  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11]
+  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland] [--host-mode] [--evdev-monitor]
+  ridealong-desktop keeper --slice <unit> --watch-sock <path> [--cgroup-path <path>] [--grace-ms <ms>] [--systemctl-bin <path>]
   ridealong-desktop --help";
 
 const SERVE_USAGE: &str = "Usage:
-  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11]
+  ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland] [--host-mode] [--evdev-monitor]
 
 Options:
   --socket <path>     Unix socket path (default /tmp/ridealong/desktop.sock).
   --display <display> X11 display (default $DISPLAY or :99).
-  --backend <name>    Backend selection: auto or x11 (default auto).
+  --backend <name>    Backend selection: auto, x11 or wayland (default auto).
+  --host-mode         Enable host takeover mode defaults and physical input monitoring.
+  --evdev-monitor     Monitor physical /dev/input/event* devices for human activity.
   --help              Show this help text.";
+
+const KEEPER_USAGE: &str = "Usage:
+  ridealong-desktop keeper --slice <unit> --watch-sock <path> [--cgroup-path <path>] [--grace-ms <ms>] [--systemctl-bin <path>]
+
+Options:
+  --slice <unit>          Session systemd slice/unit to stop on abnormal exit (e.g. ridealong-<session>.slice).
+  --watch-sock <path>     Unix socket connected to the host daemon's watch endpoint.
+  --cgroup-path <path>    Optional cgroup v2 directory; writes 1 to cgroup.kill as backstop.
+  --grace-ms <ms>         Delay before stop after abrupt socket close (default 100).
+  --systemctl-bin <path>  systemctl binary path (default systemctl).
+  --help                  Show this help text.";
 
 const INIT_USAGE: &str = "Usage:
   ridealong-desktop init [--registry-sock <path>] [--stop-timeout-ms <ms>] -- <cmd> [args...]
@@ -38,7 +57,7 @@ enum ParsedAction {
 enum Subcommand {
     Init(init::InitOptions),
     Serve(rpc::ServeOptions),
-    Keeper(Vec<String>),
+    Keeper(keeper::KeeperOptions),
 }
 
 fn main() {
@@ -61,13 +80,13 @@ fn main() {
                 process::exit(1);
             }
         },
-        Ok(ParsedAction::Run(Subcommand::Keeper(args))) => {
-            eprintln!(
-                "ridealong-desktop: subcommand 'keeper' is not implemented in Phase 0 ({} args)",
-                args.len()
-            );
-            process::exit(2);
-        }
+        Ok(ParsedAction::Run(Subcommand::Keeper(options))) => match keeper::run(options) {
+            Ok(code) => process::exit(code),
+            Err(err) => {
+                eprintln!("ridealong-desktop keeper: {err}");
+                process::exit(1);
+            }
+        },
         Err(err) => {
             eprintln!("ridealong-desktop: {err}\n\n{TOP_USAGE}");
             process::exit(2);
@@ -83,7 +102,10 @@ fn parse_args(args: &[String]) -> Result<ParsedAction, String> {
         "-h" | "--help" | "help" => Ok(ParsedAction::Help(TOP_USAGE)),
         "init" => parse_init_args(&args[1..]),
         "serve" => parse_serve_args(&args[1..]),
-        "keeper" => Ok(ParsedAction::Run(Subcommand::Keeper(args[1..].to_vec()))),
+        "keeper" => match keeper::parse_args(&args[1..])? {
+            keeper::KeeperAction::Help => Ok(ParsedAction::Help(KEEPER_USAGE)),
+            keeper::KeeperAction::Run(options) => Ok(ParsedAction::Run(Subcommand::Keeper(options))),
+        },
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -154,6 +176,8 @@ fn parse_serve_args(args: &[String]) -> Result<ParsedAction, String> {
     let mut socket = PathBuf::from("/tmp/ridealong/desktop.sock");
     let mut display = env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
     let mut backend = "auto".to_string();
+    let mut host_mode = false;
+    let mut evdev_monitor = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -197,15 +221,19 @@ fn parse_serve_args(args: &[String]) -> Result<ParsedAction, String> {
             backend = value.clone();
         } else if let Some(value) = arg.strip_prefix("--backend=") {
             backend = value.to_string();
+        } else if arg == "--host-mode" {
+            host_mode = true;
+        } else if arg == "--evdev-monitor" {
+            evdev_monitor = true;
         } else {
             return Err(format!("unknown option '{arg}' for serve"));
         }
         i += 1;
     }
 
-    if backend != "auto" && backend != "x11" {
+    if backend != "auto" && backend != "x11" && backend != "wayland" {
         return Err(format!(
-            "invalid --backend value '{backend}' (expected auto or x11)"
+            "invalid --backend value '{backend}' (expected auto, x11 or wayland)"
         ));
     }
 
@@ -213,5 +241,7 @@ fn parse_serve_args(args: &[String]) -> Result<ParsedAction, String> {
         socket,
         display,
         backend,
+        host_mode,
+        evdev_monitor,
     })))
 }

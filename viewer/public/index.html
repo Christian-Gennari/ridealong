@@ -43,6 +43,10 @@
         <button role="radio" data-mode="watch" title="Always locked. Just watch."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Watch</button>
         <button role="radio" data-mode="control" title="You use the browser. Agents wait until you release it."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 8-6 2-2 6z"/></svg>Control</button>
       </div>
+      <button class="panic" id="panic-btn" title="Stop the agent" aria-label="Stop the agent" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        <span>Stop</span>
+      </button>
       <button class="icon" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">
         <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
       </button>
@@ -70,6 +74,15 @@
       <button class="ghost" id="turn-block" hidden>Block</button>
       <button class="primary" id="done"><span id="done-label">Hand back</span> <svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
     </div>
+  </div>
+
+  <div class="human-banner" id="human-banner" role="status" aria-live="polite" hidden>
+    <span class="human-dot" aria-hidden="true"></span>
+    <div class="human-copy">
+      <strong id="human-title">Paused</strong>
+      <span id="human-reason"></span>
+    </div>
+    <button class="ghost" id="resume-btn">Hand back</button>
   </div>
 
   <div class="workspace">

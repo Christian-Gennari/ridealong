@@ -13,5 +13,5 @@ libc = "0.2"
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-x11rb = { version = "0.13", default-features = false, features = ["xtest", "shm", "shape"] }
+x11rb = { version = "0.13", default-features = false, features = ["xtest", "shm", "shape", "xinput"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

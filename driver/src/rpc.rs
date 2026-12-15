@@ -13,7 +13,11 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use crate::atspi;
+use crate::evdev;
+use crate::panic::{HumanReleaseCallback, PanicController};
 use crate::session::{DriverError, HeldRelease, Rect, SessionManager, SnapshotRef};
+use crate::wayland;
+use crate::x11::raw_input::RawInputMonitor;
 use crate::x11::input::{
     button_code, button_name, char_to_keysym, named_key_to_keysym, KEYSYM_ALT_L, KEYSYM_ALT_R,
     KEYSYM_BACKSPACE, KEYSYM_CONTROL_L, KEYSYM_CONTROL_R, KEYSYM_DELETE, KEYSYM_DOWN,
@@ -28,6 +32,8 @@ pub struct ServeOptions {
     pub socket: PathBuf,
     pub display: String,
     pub backend: String,
+    pub host_mode: bool,
+    pub evdev_monitor: bool,
 }
 
 static SERVE_SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -126,8 +132,13 @@ extern "C" fn serve_signal_handler(_signal: libc::c_int) {
 
 struct Shared {
     display: String,
-    sessions: Mutex<SessionManager>,
+    backend: String,
+    host_mode: bool,
+    compositor: String,
+    sessions: Arc<Mutex<SessionManager>>,
     x11: Mutex<X11Backend>,
+    panic: Arc<PanicController>,
+    input_monitor: Mutex<Value>,
     shutting_down: AtomicBool,
 }
 
@@ -157,6 +168,30 @@ impl Shared {
                 "driver is shutting down".to_string(),
             ));
         }
+        if self.panic.is_panic_active() {
+            let reason = self
+                .panic
+                .snapshot()
+                .get("panicReason")
+                .and_then(Value::as_str)
+                .unwrap_or("panic active")
+                .to_string();
+            return Err(DriverError::ControlLocked(format!(
+                "synthetic input is locked: panic active ({reason}); explicit resume required"
+            )));
+        }
+        if self.panic.is_human_active() {
+            let reason = self
+                .panic
+                .snapshot()
+                .get("humanReason")
+                .and_then(Value::as_str)
+                .unwrap_or("human input priority")
+                .to_string();
+            return Err(DriverError::ControlLocked(format!(
+                "synthetic input is locked: human input priority ({reason}); explicit resume required"
+            )));
+        }
         sessions.check_lease(session_id, token)
     }
 
@@ -183,6 +218,22 @@ impl Shared {
         let mut x11 = lock_x11(self);
         perform_releases(&mut x11, &releases)
     }
+
+    fn release_releases(&self, releases: &[HeldRelease]) -> (Vec<String>, Vec<String>) {
+        if releases.iter().all(HeldRelease::is_empty) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut x11 = lock_x11(self);
+        perform_releases(&mut x11, releases)
+    }
+}
+
+fn lock_input_monitor(shared: &Shared) -> Value {
+    shared
+        .input_monitor
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn perform_releases(
@@ -206,22 +257,161 @@ fn perform_releases(
 }
 
 pub fn run(options: ServeOptions) -> Result<i32, String> {
-    match options.backend.as_str() {
-        "auto" | "x11" => {}
+    let env = wayland::current_env();
+    let backend = match options.backend.as_str() {
+        "auto" | "x11" => "x11".to_string(),
+        "wayland" => {
+            if !wayland::display_available(&env) {
+                return Err(
+                    "Wayland backend unavailable: WAYLAND_DISPLAY/WAYLAND_SOCKET is not set; run inside a Wayland session or select --backend x11".to_string(),
+                );
+            }
+            let probe = wayland::portal::probe_portal();
+            let capabilities = wayland::detect_capabilities_from(&env, &probe);
+            if !capabilities.portal_available
+                || !capabilities.screen_cast
+                || !capabilities.remote_desktop
+            {
+                return Err(format!(
+                    "Wayland backend unavailable: xdg-desktop-portal ScreenCast and RemoteDesktop are required (portalAvailable={}, screenCast={}, remoteDesktop={}, compositor={}, windowBridge={}, error={}); install/enable xdg-desktop-portal with RemoteDesktop support or select --backend x11",
+                    capabilities.portal_available,
+                    capabilities.screen_cast,
+                    capabilities.remote_desktop,
+                    capabilities.compositor,
+                    capabilities.window_bridge,
+                    capabilities.portal_error.as_deref().unwrap_or("portal interfaces missing")
+                ));
+            }
+            "wayland".to_string()
+        }
         other => {
             return Err(format!(
-                "unsupported backend '{other}' (expected 'auto' or 'x11')"
+                "unsupported backend '{other}' (expected 'auto', 'x11' or 'wayland')"
             ))
+        }
+    };
+    let compositor = if backend == "wayland" {
+        let detected = wayland::detect_wayland_compositor(&env);
+        if detected == "unknown" {
+            "wayland".to_string()
+        } else {
+            detected
+        }
+    } else if wayland::display_available(&env) {
+        let detected = wayland::detect_wayland_compositor(&env);
+        if detected == "unknown" {
+            "x11".to_string()
+        } else {
+            detected
+        }
+    } else {
+        "x11".to_string()
+    };
+
+    let x11 = X11Backend::connect(&options.display).map_err(|error| {
+        if backend == "wayland" {
+            format!(
+                "Wayland portal is available (compositor={compositor}), but the XWayland display '{}' could not be opened: {error}",
+                options.display
+            )
+        } else {
+            error
+        }
+    })?;
+    let shared = Arc::new(Shared {
+        display: options.display.clone(),
+        backend: backend.clone(),
+        host_mode: options.host_mode,
+        compositor,
+        sessions: Arc::new(Mutex::new(SessionManager::new())),
+        x11: Mutex::new(x11),
+        panic: Arc::new(PanicController::new()),
+        input_monitor: Mutex::new(json!({
+            "enabled": false,
+            "mode": "none",
+            "deviceCount": 0,
+            "error": null
+        })),
+        shutting_down: AtomicBool::new(false),
+    });
+
+    let release_callback: HumanReleaseCallback = {
+        let shared = Arc::clone(&shared);
+        Arc::new(move |releases: &[HeldRelease]| {
+            let _ = shared.release_releases(releases);
+        })
+    };
+
+    let mut monitor_modes: Vec<&'static str> = Vec::new();
+    let mut monitor_errors: Vec<String> = Vec::new();
+    let mut monitor_device_count: usize = 0usize;
+    let mut evdev_handle: Option<evdev::EvdevMonitor> = None;
+    let mut raw_input_handle: Option<RawInputMonitor> = None;
+
+    let want_evdev = options.evdev_monitor || (options.host_mode && backend == "wayland");
+    if want_evdev {
+        match evdev::EvdevMonitor::start(
+            Path::new("/dev/input"),
+            Path::new("/sys"),
+            None,
+            Arc::clone(&shared.panic),
+            Arc::clone(&shared.sessions),
+            Arc::clone(&release_callback),
+        ) {
+            Ok(monitor) => {
+                monitor_modes.push("evdev");
+                monitor_device_count = monitor.devices().len();
+                if monitor_device_count == 0 {
+                    let access = evdev::check_evdev_access(Path::new("/dev/input"));
+                    monitor_errors.push(if access.remediation.is_empty() {
+                        "no readable physical /dev/input/event* devices".to_string()
+                    } else {
+                        access.remediation
+                    });
+                }
+                evdev_handle = Some(monitor);
+            }
+            Err(error) => {
+                monitor_errors.push(format!("evdev monitor failed: {error}"));
+            }
         }
     }
 
-    let x11 = X11Backend::connect(&options.display)?;
-    let shared = Arc::new(Shared {
-        display: options.display.clone(),
-        sessions: Mutex::new(SessionManager::new()),
-        x11: Mutex::new(x11),
-        shutting_down: AtomicBool::new(false),
-    });
+    if options.host_mode && backend != "wayland" {
+        match RawInputMonitor::start(
+            &options.display,
+            Arc::clone(&shared.panic),
+            Arc::clone(&shared.sessions),
+            Arc::clone(&release_callback),
+        ) {
+            Ok(monitor) => {
+                monitor_modes.push("xinput2");
+                raw_input_handle = Some(monitor);
+            }
+            Err(error) => monitor_errors.push(error),
+        }
+    }
+
+    {
+        let mut input_monitor = shared
+            .input_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *input_monitor = json!({
+            "enabled": !monitor_modes.is_empty(),
+            "mode": if monitor_modes.is_empty() {
+                "none".to_string()
+            } else {
+                monitor_modes.join("+")
+            },
+            "deviceCount": monitor_device_count,
+            "error": if monitor_errors.is_empty() {
+                Value::Null
+            } else {
+                Value::String(monitor_errors.join("; "))
+            }
+        });
+    }
 
     let listener = setup_listener(&options.socket)
         .map_err(|error| format!("failed to bind desktop socket {}: {error}", options.socket.display()))?;
@@ -278,6 +468,8 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
     }
 
     shared.shutting_down.store(true, Ordering::SeqCst);
+    drop(evdev_handle);
+    drop(raw_input_handle);
     let _ = shared.release_all_held();
     drop(listener);
     Ok(0)
@@ -477,6 +669,10 @@ fn dispatch_method(shared: &Shared, method: &str, params: &Map<String, Value>) -
         "lease_set" => method_lease_set(shared, params),
         "lease_revoke" => method_lease_revoke(shared, params),
         "session_cleanup" => method_session_cleanup(shared, params),
+        "panic" => method_panic(shared, params),
+        "human_status" => method_human_status(shared),
+        "clear_human_active" => method_clear_human_active(shared, params),
+        "events_poll" => method_events_poll(shared, params),
         other => {
             return Err(RpcError::MethodNotFound(format!(
                 "unknown method '{other}'"
@@ -769,15 +965,22 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         (width, height, x11.has_xtest(), x11.has_xshm())
     };
     let atspi_available = atspi::is_available();
+    let status = shared.panic.snapshot();
     Ok(json!({
-        "backend": "x11",
+        "backend": shared.backend,
         "display": shared.display,
         "width": width,
         "height": height,
         "atspi": atspi_available,
         "xtest": xtest,
         "xshm": xshm,
-        "overlay": false
+        "overlay": false,
+        "hostMode": shared.host_mode,
+        "humanActive": status.get("humanActive").cloned().unwrap_or(Value::Bool(false)),
+        "panicActive": status.get("panicActive").cloned().unwrap_or(Value::Bool(false)),
+        "inputMonitor": lock_input_monitor(shared),
+        "compositor": shared.compositor,
+        "keeper": true
     }))
 }
 
@@ -1677,6 +1880,11 @@ fn method_lease_set(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
     let lease_token = opt_string(params, "leaseToken")?;
     let owner_session = opt_string(params, "ownerSessionId")?;
     let locked = opt_bool(params, "locked", false)?;
+    if !locked && (shared.panic.is_human_active() || shared.panic.is_panic_active()) {
+        return Err(DriverError::ControlLocked(
+            "cannot unlock input lease while human activity or panic is active; call clear_human_active explicitly".to_string(),
+        ));
+    }
     let releases = {
         let mut sessions = lock_sessions(shared);
         sessions.set_lease(lease_token, owner_session, locked)
@@ -1706,6 +1914,73 @@ fn method_lease_revoke(shared: &Shared, params: &Map<String, Value>) -> Result<V
         "ok": true,
         "releasedKeys": released_keys,
         "releasedButtons": released_buttons
+    }))
+}
+
+fn opt_u64(params: &Map<String, Value>, name: &str) -> Result<Option<u64>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_i64().and_then(|value| u64::try_from(value).ok()))
+            .map(Some)
+            .ok_or_else(|| invalid_args(format!("parameter '{name}' must be a non-negative integer"))),
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be a non-negative integer"
+        ))),
+    }
+}
+
+fn method_panic(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let reason = opt_string(params, "reason")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "manual panic".to_string());
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        shared.panic.trigger_panic(reason, &mut sessions)
+    };
+    let (released_keys, released_buttons) = shared.release_releases(&releases);
+    Ok(json!({
+        "ok": true,
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons,
+        "status": shared.panic.snapshot()
+    }))
+}
+
+fn method_human_status(shared: &Shared) -> Result<Value, DriverError> {
+    Ok(shared.panic.snapshot())
+}
+
+fn method_clear_human_active(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let lease_token = opt_string(params, "leaseToken")?;
+    let owner_session = opt_string(params, "ownerSessionId")?;
+    let clear_panic = opt_bool(params, "clearPanic", false)?;
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        shared
+            .panic
+            .clear(&mut sessions, lease_token, owner_session, clear_panic)
+    };
+    let (released_keys, released_buttons) = shared.release_releases(&releases);
+    Ok(json!({
+        "ok": true,
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons,
+        "status": shared.panic.snapshot()
+    }))
+}
+
+fn method_events_poll(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let since_seq = opt_u64(params, "sinceSeq")?.unwrap_or(0);
+    let events = shared.panic.events_since(since_seq);
+    let status = shared.panic.snapshot();
+    Ok(json!({
+        "events": events,
+        "status": status
     }))
 }
 

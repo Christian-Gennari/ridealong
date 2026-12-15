@@ -631,3 +631,124 @@ test("desktop window focus is reported in viewer state and SSE events", async ()
   assert.deepEqual(current.activeWindow, expected);
   assert.deepEqual(current.sessions.find((s) => s.id === id).activeWindow, expected);
 });
+
+test("panic stops the agent, locks the gate and SSE/health expose panic state", async () => {
+  const viewer = api(await start(16331, { HOST_MODE: "1" }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, true);
+  const before = await viewer.view();
+  assert.equal(before.hostMode, true);
+  assert.equal(before.humanActive, false);
+  assert.equal(before.panicActive, false);
+  assert.equal(before.strictness, "strict");
+  const healthBefore = await viewer.call("/api/health");
+  assert.equal(healthBefore.status, 200);
+  assert.equal(healthBefore.hostMode, true);
+  assert.equal(healthBefore.humanActive, false);
+  assert.equal(healthBefore.panicActive, false);
+  assert.equal(healthBefore.strictness, "strict");
+
+  const panicked = await viewer.call("/api/panic", { reason: "Stop button" });
+  assert.equal(panicked.status, 200);
+  assert.equal(panicked.ok, true);
+  assert.equal(panicked.mode, "watch");
+  assert.equal(panicked.panicActive, true);
+  assert.equal(panicked.reason, "Stop button");
+
+  const view = await viewer.view();
+  assert.equal(view.mode, "watch");
+  assert.equal(view.panicActive, true);
+  assert.equal(view.panicReason, "Stop button");
+  assert.equal(view.activity[0].text, "Pressed Stop: Stop button");
+  assert.equal(view.activity[0].panic, true);
+  const health = await viewer.call("/api/health");
+  assert.equal(health.panicActive, true);
+  assert.equal(health.panicReason, "Stop button");
+
+  const pausedGate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(pausedGate.go, false);
+  assert.equal(pausedGate.panicActive, true);
+  assert.equal(pausedGate.panicReason, "Stop button");
+  assert.notEqual(pausedGate.leaseToken, gate.leaseToken);
+
+  const resumed = await viewer.call("/api/human-active", { active: false });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.panicActive, false);
+  const after = await viewer.view();
+  assert.equal(after.panicActive, false);
+  assert.equal(after.humanActive, false);
+  assert.equal((await viewer.call(`/api/gate?session=${id}`)).go, true);
+  await viewer.call("/api/session/end", { id });
+});
+
+test("human-active locks the gate, rotates the lease and clears on hand back or explicit control", async () => {
+  const viewer = api(await start(16332, { HOST_MODE: "1" }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const lease = await viewer.call("/api/control/lease", { sessionId: id });
+  assert.equal(lease.ok, true);
+
+  const took = await viewer.call("/api/human-active", { active: true, reason: "physical mouse" });
+  assert.equal(took.status, 200);
+  assert.equal(took.ok, true);
+  assert.equal(took.humanActive, true);
+  assert.equal(took.humanReason, "physical mouse");
+  const view = await viewer.view();
+  assert.equal(view.humanActive, true);
+  assert.equal(view.humanReason, "physical mouse");
+  assert.equal(view.hostState, "human_active");
+  const health = await viewer.call("/api/health");
+  assert.equal(health.humanActive, true);
+  assert.equal(health.humanReason, "physical mouse");
+
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, false);
+  assert.equal(gate.locked, true);
+  assert.equal(gate.humanActive, true);
+  assert.equal(gate.humanReason, "physical mouse");
+  assert.notEqual(gate.leaseToken, lease.leaseToken);
+
+  const resumed = await viewer.call("/api/human-active", { active: false });
+  assert.equal(resumed.humanActive, false);
+  assert.equal((await viewer.view()).humanActive, false);
+  assert.equal((await viewer.call(`/api/gate?session=${id}`)).go, true);
+
+  await viewer.call("/api/human-active", { active: true, reason: "typing" });
+  assert.equal((await viewer.view()).humanActive, true);
+  await viewer.call("/api/mode", { mode: "auto" });
+  assert.equal((await viewer.view()).humanActive, false);
+
+  await viewer.call("/api/human-active", { active: true, reason: "dragging" });
+  assert.equal((await viewer.call("/api/control/lease", { sessionId: id })).ok, true);
+  assert.equal((await viewer.view()).humanActive, false);
+  await viewer.call("/api/session/end", { id });
+});
+
+test("host-stream relays frames only when host mode is enabled", async (t) => {
+  await start(16333, { HOST_MODE: "1" });
+  const open = (url) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.once("open", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  const a = await open("ws://127.0.0.1:16333/host-stream");
+  const b = await open("ws://127.0.0.1:16333/host-stream");
+  t.after(() => { a.terminate(); b.terminate(); });
+  const got = [];
+  b.on("message", (data) => got.push(String(data)));
+  const frame = JSON.stringify({ type: "host.frame", seq: 1, width: 640, height: 480 });
+  a.send(frame);
+  for (let i = 0; i < 100 && !got.length; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(JSON.parse(got[0]), { type: "host.frame", seq: 1, width: 640, height: 480 });
+
+  await start(16334);
+  const refused = await new Promise((resolve) => {
+    const ws = new WebSocket("ws://127.0.0.1:16334/host-stream");
+    ws.once("open", () => { ws.terminate(); resolve("open"); });
+    ws.once("error", () => resolve("error"));
+    ws.once("close", () => resolve("closed"));
+  });
+  assert.notEqual(refused, "open");
+});

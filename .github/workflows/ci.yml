@@ -24,12 +24,19 @@ jobs:
         run: node --test mcp/test/*.test.mjs
       - name: Desktop
         run: node --test desktop/test/*.test.mjs
+      - name: Host
+        run: node --test host/test/*.test.mjs
+      - name: CLI
+        run: node --test cli/test/*.test.mjs
       - name: Driver
         run: cargo test --locked
         working-directory: driver
       - name: Syntax
         run: |
           node --check mcp/ridealong-mcp.mjs
+          node --check cli/host.mjs
+          node --check cli/main.mjs
+          node --check cli/connect.mjs
           node --check ridealong-cursor/background.js
           node --check ridealong-cursor/cursor.js
           node --check docker/supervise.mjs
@@ -37,6 +44,8 @@ jobs:
           node --check viewer/rfb-filter.mjs
           for file in shared/*.mjs; do node --check "$file"; done
           node --check shared/desktop-protocol.mjs
+          node --check shared/host-protocol.mjs
+          for file in host/*.mjs; do if [ -e "$file" ]; then node --check "$file"; fi; done
           for file in desktop/*.mjs; do node --check "$file"; done
       - name: Shell
         run: shellcheck --severity=warning docker/ridealong-mcp scripts/remove-host-install

@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod clipboard;
 pub mod input;
+pub mod raw_input;
 pub mod windows;
 
 use std::collections::HashMap;

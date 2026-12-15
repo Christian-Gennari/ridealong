@@ -26,7 +26,26 @@ const ACTIVITY_LIMIT = 40;
 const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
-const state = { mode: "auto", turns: [], activity: [], activeWindow: null };
+const HOST_MODE = process.env.HOST_MODE === "1" || process.env.RIDEALONG_MODE === "host";
+const STRICTNESS_VALUES = new Set(["standard", "careful", "strict"]);
+const INITIAL_STRICTNESS = (() => {
+  const raw = String(process.env.RIDEALONG_STRICTNESS || process.env.HOST_STRICTNESS || "").trim();
+  if (STRICTNESS_VALUES.has(raw)) return raw;
+  return HOST_MODE ? "strict" : "standard";
+})();
+const state = {
+  mode: "auto",
+  turns: [],
+  activity: [],
+  activeWindow: null,
+  humanActive: false,
+  humanReason: "",
+  humanSince: null,
+  panicActive: false,
+  panicReason: "",
+  panicAt: null,
+  strictness: INITIAL_STRICTNESS,
+};
 const sessions = new Map();
 const streams = new Set();
 let leaseToken = crypto.randomUUID();
@@ -334,8 +353,9 @@ setInterval(() => {
 const BRAVE_CHECK_MS = 5000;
 const BRAVE_STRIKES = 3;
 let braveStrikes = 0;
-const braveDown = () => braveStrikes >= BRAVE_STRIKES;
+const braveDown = () => !HOST_MODE && braveStrikes >= BRAVE_STRIKES;
 setInterval(async () => {
+  if (HOST_MODE) return;
   const was = braveDown();
   try {
     await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, { signal: AbortSignal.timeout(3000) });
@@ -351,6 +371,7 @@ const BRAVE_STALE_DAYS = 14;
 const imageAge = () => (Date.now() / 1000 - Number(process.env.RIDEALONG_BUILT || Date.now() / 1000)) / 86400;
 
 const canAct = () => state.mode !== "control";
+const pauseActive = () => state.humanActive || state.panicActive;
 // Control holds the session on screen. With nobody on screen it holds all of them.
 const held = (session) => state.mode === "control" && (!session || followed === null || followed === session);
 // Where a waiting agent stands: at the front its limit runs, behind it nothing does.
@@ -380,8 +401,37 @@ const driverCall = (method, params) => {
     return Promise.reject(err);
   }
 };
+const driverPanic = (reason) => {
+  const driver = getDesktopDriver();
+  if (!driver) return Promise.resolve();
+  let call = null;
+  if (typeof driver.panic === "function") call = () => driver.panic({ reason });
+  else if (typeof driver.request === "function") call = () => driver.request("panic", { reason });
+  if (!call) return driverCall("leaseRevoke", { reason }).catch(() => {});
+  return Promise.resolve().then(call).catch(() => driverCall("leaseRevoke", { reason })).catch(() => {});
+};
 const syncDriverLease = () => {
-  driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() }).catch(() => {});
+  driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() || pauseActive() }).catch(() => {});
+};
+const pauseFields = () => ({
+  hostMode: HOST_MODE,
+  humanActive: state.humanActive,
+  humanReason: state.humanReason,
+  humanSince: state.humanSince,
+  panicActive: state.panicActive,
+  panicReason: state.panicReason,
+  panicAt: state.panicAt,
+  state: state.panicActive ? "panic" : state.humanActive ? "human_active" : state.mode === "control" ? "agent_control" : "watch",
+});
+const clearHumanPause = () => {
+  const changed = state.humanActive || state.panicActive;
+  state.humanActive = false;
+  state.humanReason = "";
+  state.humanSince = null;
+  state.panicActive = false;
+  state.panicReason = "";
+  state.panicAt = null;
+  return changed;
 };
 
 const view = () => {
@@ -398,7 +448,14 @@ const view = () => {
     })),
     elsewhere: followed === null && pinned,
     turnHere: state.turns[0]?.session === followed,
-    activity: state.activity, locked: locked(), paused: !canAct(),
+    activity: state.activity, locked: locked(), paused: !canAct() || pauseActive(),
+    hostMode: HOST_MODE,
+    humanActive: state.humanActive,
+    humanReason: state.humanReason,
+    panicActive: state.panicActive,
+    panicReason: state.panicReason,
+    strictness: state.strictness,
+    hostState: pauseFields().state,
     braveDown: braveDown(), version: process.env.RIDEALONG_VERSION || "dev",
     rules, staleDays: imageAge() > BRAVE_STALE_DAYS ? Math.floor(imageAge()) : 0,
   };
@@ -581,6 +638,14 @@ const api = {
       closingSessions,
       cleanupIncidents,
       blockedInputCount,
+      hostMode: HOST_MODE,
+      humanActive: state.humanActive,
+      humanReason: state.humanReason,
+      panicActive: state.panicActive,
+      panicReason: state.panicReason,
+      strictness: state.strictness,
+      state: pauseFields().state,
+      mode: state.mode,
     });
   },
   "POST /api/brave/restart": (req, res) => {
@@ -614,13 +679,56 @@ const api = {
   },
   "GET /api/gate": async (req, res, url) => {
     const session = url.searchParams.get("session");
+    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, ...pauseFields() });
     if (held(session)) await nextChange();
-    json(res, 200, { go: !held(session), leaseToken });
+    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, ...pauseFields() });
+    json(res, 200, { go: !held(session), leaseToken, ...pauseFields() });
   },
   "POST /api/control/lease": async (req, res) => {
     const { sessionId } = await readBody(req);
+    const resumed = clearHumanPause();
     if (held(sessionId)) return json(res, 409, { ok: false, locked: true });
+    if (resumed) {
+      log("You", "Took control");
+      if (!publish()) syncDriverLease();
+    }
     json(res, 200, { ok: true, leaseToken, ownerSessionId: sessionId || followed, locked: false });
+  },
+  "POST /api/panic": async (req, res) => {
+    const { reason } = await readBody(req);
+    const reasonText = clip(reason, 140);
+    state.mode = "watch";
+    leaseToken = crypto.randomUUID();
+    state.panicActive = true;
+    state.panicReason = reasonText;
+    state.panicAt = Date.now();
+    log("You", reasonText ? `Pressed Stop: ${clip(reasonText, 60)}` : "Pressed Stop", { panic: true });
+    driverPanic(reasonText).catch(() => {});
+    syncDriverLease();
+    publish();
+    json(res, 200, { ok: true, mode: state.mode, panicActive: true, reason: state.panicReason });
+  },
+  "POST /api/human-active": async (req, res) => {
+    const body = await readBody(req);
+    const active = body?.active === true || body?.active === "true" || body?.active === 1;
+    const reasonText = clip(body?.reason, 140);
+    if (active) {
+      const wasActive = state.humanActive;
+      state.humanActive = true;
+      state.humanReason = reasonText || "Physical input detected";
+      state.humanSince = wasActive && state.humanSince ? state.humanSince : Date.now();
+      leaseToken = crypto.randomUUID();
+      if (!wasActive) log("You", reasonText ? `Took over the desktop: ${clip(reasonText, 60)}` : "Took over the desktop");
+      driverCall("leaseRevoke", { reason: state.humanReason }).catch(() => {});
+      syncDriverLease();
+      publish();
+      return json(res, 200, { ok: true, mode: state.mode, ...pauseFields() });
+    }
+    const resumed = clearHumanPause();
+    if (resumed) log("You", "Handed back control");
+    syncDriverLease();
+    publish();
+    json(res, 200, { ok: true, mode: state.mode, ...pauseFields() });
   },
   "POST /api/control/revoke": async (req, res) => {
     const { reason } = await readBody(req);
@@ -790,6 +898,7 @@ const api = {
     }
     if (!state.turns.length) pinned = false;
     if (state.mode === "control" && !state.turns.length) state.mode = "auto";
+    clearHumanPause();
     if (!publish()) syncDriverLease();
     json(res, 200, {});
   },
@@ -799,6 +908,7 @@ const api = {
     if (mode !== state.mode && mode === "control") log("You", "Took control");
     if (mode !== state.mode && state.mode === "control") log("You", "Released control");
     state.mode = mode;
+    clearHumanPause();
     if (!publish()) syncDriverLease();
     json(res, 200, {});
   },
@@ -850,9 +960,28 @@ const server = http.createServer(async (req, res) => {
 });
 
 const wss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has("binary") ? "binary" : false) });
+const hostStreamWss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has("binary") ? "binary" : false) });
+const hostStreams = new Set();
+hostStreamWss.on("connection", (ws) => {
+  hostStreams.add(ws);
+  ws.on("message", (data) => {
+    for (const client of hostStreams) {
+      if (client === ws) continue;
+      if (client.readyState === 1) client.send(data);
+    }
+  });
+  const drop = () => hostStreams.delete(ws);
+  ws.on("close", drop);
+  ws.on("error", drop);
+});
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/host-stream") {
+    if (!HOST_MODE || !hostAllowed(req) || !authorised(req, url) || !sameOrigin(req)) return socket.destroy();
+    hostStreamWss.handleUpgrade(req, socket, head, (ws) => hostStreamWss.emit("connection", ws, req));
+    return;
+  }
   if (url.pathname !== "/websockify" || !hostAllowed(req) || !authorised(req, url) || !sameOrigin(req)) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
     const vnc = net.connect(VNC_PORT, "127.0.0.1");

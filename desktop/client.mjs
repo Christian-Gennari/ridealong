@@ -27,6 +27,10 @@ const RPC_METHOD_TO_CLIENT = Object.freeze({
   lease_set: "leaseSet",
   lease_revoke: "leaseRevoke",
   session_cleanup: "sessionCleanup",
+  panic: "panic",
+  human_status: "humanStatus",
+  clear_human_active: "clearHumanActive",
+  events_poll: "eventsPoll",
 });
 
 export function createDesktopClient({

@@ -53,6 +53,10 @@ export const DESKTOP_METHODS = Object.freeze([
   "lease_set",
   "lease_revoke",
   "session_cleanup",
+  "panic",
+  "human_status",
+  "clear_human_active",
+  "events_poll",
 ]);
 
 const KNOWN_ERROR_CODES = new Set(Object.values(DESKTOP_ERROR));

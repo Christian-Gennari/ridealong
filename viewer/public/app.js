@@ -474,11 +474,26 @@ const renderTakeover = (working, turn) => {
   } else if (!poked) $("takeover").hidden = true;
 };
 
+const renderHumanBanner = () => {
+  const paused = Boolean(view?.humanActive || view?.panicActive);
+  $("human-banner").hidden = !paused;
+  if (!paused) return;
+  const panic = Boolean(view.panicActive);
+  $("human-title").textContent = panic ? "Agent paused" : "Human active";
+  const reason = panic
+    ? (view.panicReason || "The agent was stopped. Hand back when you are ready.")
+    : (view.humanReason || "The human took over. The agent waits until you hand back.");
+  $("human-reason").textContent = reason;
+  $("human-banner").dataset.kind = panic ? "panic" : "human";
+};
+
 const render = () => {
   if (!view) {
     $("who").textContent = "Reconnecting";
     $("who-note").textContent = "";
     $("what").replaceChildren();
+    $("human-banner").hidden = true;
+    $("panic-btn").hidden = true;
     return;
   }
   const { mode, turn, agent } = view;
@@ -507,6 +522,9 @@ const render = () => {
   else if (view.elsewhere) say("Your tab", "idle", lastLine());
   else if (working) say(agent.name, "", phrase(agent.text));
   else say("Standing by", activeWindowTitle, lastLine());
+  const paused = Boolean(view.humanActive || view.panicActive);
+  $("panic-btn").hidden = !(view.hostMode || working || paused);
+  renderHumanBanner();
   renderTakeover(working, turn);
   renderTurn();
   announce();
@@ -615,6 +633,20 @@ const answerTurn = (blocked) => {
 };
 $("done").addEventListener("click", () => answerTurn(false));
 $("turn-block").addEventListener("click", () => answerTurn(true));
+$("panic-btn").addEventListener("click", async () => {
+  if ($("panic-btn").disabled) return;
+  $("panic-btn").disabled = true;
+  try { await post("/api/panic", { reason: "Stop button" }); }
+  catch { /* the next state update will restore the control */ }
+  finally { $("panic-btn").disabled = false; }
+});
+$("resume-btn").addEventListener("click", async () => {
+  if ($("resume-btn").disabled) return;
+  $("resume-btn").disabled = true;
+  try { await post("/api/human-active", { active: false, reason: "handed back" }); }
+  catch { /* the next state update will restore the control */ }
+  finally { $("resume-btn").disabled = false; }
+});
 
 // A click on a locked screen would otherwise do nothing and explain nothing.
 let takeoverTimer;

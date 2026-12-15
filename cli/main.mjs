@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "./connect.mjs";
+import { hostCommand, readHostConfig, viewerLink } from "./host.mjs";
 import {
   WINDOWS, Fail, die, parseConfig, formatConfig, which, run, attach, launch, sleep,
   lanAddress, resolvePath, timezone,
@@ -47,7 +48,13 @@ const USAGE = `Usage: ridealong [--name NAME] <command>
   logs      Follow the logs
   update    Get the latest version, including Brave, and restart
   connect   Connect the MCP clients installed here
+              --host                             Register the host-mode MCP server
   mcp       Run the MCP server on stdio (what agents start)
+              --mode host                        Use the native Linux host daemon (no Docker)
+  host      Run Ridealong on your Linux desktop (no Docker)
+              install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput]
+              start [--foreground] [--port N] [--unsafe-no-systemd]
+              stop | status | enable | disable | uninstall
   migrate   Replace an older install that ran directly on this server (Linux)
   uninstall Remove the container and agent config, keeping your profile and files
   version   Print the version
@@ -358,34 +365,65 @@ const update = async (it) => {
   await up(it, [], { refresh: true });
 };
 
-const connectAgents = (it, remove = false) => {
+const connectAgents = (it, remove = false, hostMode = false) => {
   const { command, prefix } = mcpCommand(it);
   // npx runs from a cache that npm may clear, and the agents would lose the command.
   if (!remove && /[\\/]_npx[\\/]/.test(ROOT)) {
     it.out(`Agents would start ridealong from npx's cache, which npm can clear. Install it for good: npm install -g ${PKG.name}, then run: ridealong connect`);
   }
+  let url = it.config.RIDEALONG_URL || "the viewer";
+  if (hostMode) {
+    const hostConfig = readHostConfig({ env: process.env }) || {};
+    url = viewerLink(hostConfig);
+  }
   connect({
     home: it.home,
-    url: it.config.RIDEALONG_URL || "the viewer",
-    command, prefix, remove, log: it.out,
+    url,
+    command, prefix, remove, log: it.out, host: hostMode,
     instructions: fs.readFileSync(path.join(ROOT, "docs", "agent-instructions.md"), "utf8"),
   });
 };
 
 // Stdin and stdout belong to the MCP client here, so anything else goes to stderr.
-const mcp = async (it, args) => {
-  load(it);
-  haveDocker();
-  if (!running(it)) await up(it, []);
-  const env = process.env.RIDEALONG_ELICITATION ? ["-e", "RIDEALONG_ELICITATION"] : [];
-  const [file, argv, extra] = launch("docker", ["exec", "-i", ...env, it.container, "ridealong-mcp", ...args]);
-  const child = spawn(file, argv, { ...extra, stdio: "inherit" });
+const mcpMode = (args) => {
+  const at = args.findIndex((a) => a === "--mode" || a.startsWith("--mode="));
+  if (at < 0) return process.env.RIDEALONG_MODE || "";
+  if (args[at] === "--mode") {
+    if (at + 1 >= args.length) die("--mode needs a value");
+    return args[at + 1];
+  }
+  return args[at].slice("--mode=".length);
+};
+
+const spawnForwardingSignals = (file, argv, extra, options = {}) => {
+  const child = spawn(file, argv, { ...extra, stdio: "inherit", ...options });
   // The client ends us with a signal; pass it on, so the session closes its tab.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
     process.on(signal, () => { try { child.kill(signal); } catch { /* gone */ } });
   }
   child.on("error", (e) => { console.error(e.message); process.exit(127); });
   child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 : 1)));
+};
+
+const mcp = async (it, args) => {
+  const mode = mcpMode(args);
+  if (mode === "host") {
+    const script = path.join(ROOT, "mcp", "ridealong-mcp.mjs");
+    if (!fs.existsSync(script)) die(`Host MCP server not found at ${script}`);
+    const hostConfig = readHostConfig({ env: process.env }) || {};
+    const env = { ...process.env, RIDEALONG_MODE: "host" };
+    if (!env.RIDEALONG_HOST_URL && !env.VIEWER_URL) env.RIDEALONG_HOST_URL = `http://127.0.0.1:${hostConfig.port || 6086}`;
+    if (hostConfig.token && !env.RIDEALONG_HOST_TOKEN) env.RIDEALONG_HOST_TOKEN = hostConfig.token;
+    if (hostConfig.token && !env.VIEWER_TOKEN) env.VIEWER_TOKEN = hostConfig.token;
+    spawnForwardingSignals(process.execPath, [script, ...args], {}, { env });
+    return;
+  }
+  load(it);
+  haveDocker();
+  if (!running(it)) await up(it, []);
+  const env = process.env.RIDEALONG_ELICITATION ? ["-e", "RIDEALONG_ELICITATION"] : [];
+  const [file, argv, extra] = launch("docker", ["exec", "-i", ...env, it.container, "ridealong-mcp", ...args]);
+  spawnForwardingSignals(file, argv, extra);
 };
 
 const migrate = async (it, args) => {
@@ -437,12 +475,15 @@ export const main = async (argv) => {
     case "status": status(it); return 0;
     case "logs": return plain(() => composeLive(it, ["logs", "-f", "--tail", "100"]));
     case "update": await update(it); return 0;
-    case "connect":
+    case "connect": {
       if (it.suffix) die(`Agents connect to the default instance only. For ${name}, run: RIDEALONG_NAME=${name} ridealong mcp`);
       load(it);
-      connectAgents(it, args[0] === "--remove");
+      for (const arg of args) if (arg !== "--remove" && arg !== "--host") die(`Unknown option: ${arg}`);
+      connectAgents(it, args.includes("--remove"), args.includes("--host"));
       return 0;
+    }
     case "mcp": await mcp(it, args); return null;
+    case "host": return await hostCommand(args, { out: it.out });
     case "migrate": await migrate(it, args); return 0;
     case "uninstall": uninstall(it); return 0;
     case "version": case "--version": case "-v": console.log(version()); return 0;
