@@ -353,12 +353,151 @@ test("a killed agent leaves none of its tabs behind", async () => {
     res.end(JSON.stringify(req.url === "/json/list" ? [main, popup, other].map((id) => ({ id, type: "page" })) : {}));
   });
   await new Promise((resolve) => cdp.listen(16291, "127.0.0.1", resolve));
-  const b = api(await start(16290, { CDP_PORT: "16291" }));
+  const b = api(await start(16290, { CDP_PORT: "16291", RIDEALONG_SESSION_LOST_MS: "600" }));
   const id = await b.join("Claude");
   await b.call("/api/session/target", { id, target: main });
   await b.call("/api/session/beat", { id, tabs: [main, popup] });
-  // No more beats: the viewer gives up on it after 35 seconds.
-  await new Promise((resolve) => setTimeout(resolve, 41000));
+  // No more beats: the viewer gives up on it after 600 ms.
+  for (let i = 0; i < 50 && closed.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 100));
   cdp.close();
   assert.deepEqual(closed, [main, popup]);
+});
+
+test("ending a session waits for close retries before dropping it", async (t) => {
+  const main = "A".repeat(32);
+  const attempts = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) {
+      const id = req.url.split("/").pop();
+      attempts.push(id);
+      const count = attempts.filter((x) => x === id).length;
+      if (count <= 2) { res.writeHead(500, { "Content-Type": "application/json" }); return res.end("{}"); }
+    }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([{ id: main, type: "page" }]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16293, "127.0.0.1", resolve));
+  const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-ledger-"));
+  t.after(() => {
+    cdp.close();
+    fs.rmSync(ledgerDir, { recursive: true, force: true });
+  });
+  const c = api(await start(16292, { CDP_PORT: "16293", RIDEALONG_LEDGER_DIR: ledgerDir }));
+  const id = await c.join("Claude");
+  await c.call("/api/activity", { session: id, text: "Working" });
+  await c.call("/api/session/target", { id, target: main });
+  let settled = false;
+  const ending = c.call("/api/session/end", { id, tabs: [main], alreadyClosed: true }).then((r) => { settled = true; return r; });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(settled, false, "end waits for the close retries");
+  const during = await c.call("/api/health");
+  assert.equal(during.closingSessions, 1);
+  assert.equal(during.sessions, 0);
+  assert.deepEqual((await c.view()).sessions, []);
+  const ledgerFile = path.join(ledgerDir, `${id}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(ledgerFile, "utf8")).status, "closing");
+  assert.deepEqual(await ending, { status: 200, ok: true, verified: true });
+  assert.equal(attempts.filter((x) => x === main).length, 3);
+  const after = await c.call("/api/health");
+  assert.equal(after.closingSessions, 0);
+  assert.equal(after.sessions, 0);
+  assert.equal(after.cleanupIncidents, 0);
+  assert.equal(fs.existsSync(ledgerFile), false);
+});
+
+test("ending a session closes popups found by its opener chain before dropping it", async (t) => {
+  const main = "1".repeat(32);
+  const second = "2".repeat(32);
+  const popup = "3".repeat(32);
+  const popup2 = "4".repeat(32);
+  const other = "5".repeat(32);
+  const closed = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) closed.push(req.url.split("/").pop());
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([
+        { id: main, type: "page" },
+        { id: second, type: "page" },
+        { id: other, type: "page" },
+        { id: popup2, type: "page", openerId: popup },
+        { id: popup, type: "page", openerId: main },
+      ]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16295, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16294, { CDP_PORT: "16295" }));
+  const id = await c.join("Claude");
+  await c.call("/api/session/target", { id, target: main });
+  assert.deepEqual(await c.call("/api/session/end", { id, tabs: [main, second], alreadyClosed: true }), { status: 200, ok: true, verified: true });
+  assert.deepEqual(closed, [main, second, popup, popup2]);
+  assert.ok(!closed.includes(other));
+  const health = await c.call("/api/health");
+  assert.equal(health.sessions, 0);
+  assert.equal(health.closingSessions, 0);
+});
+
+test("a heartbeat while a session is closing merges tabs and does not revive it", async (t) => {
+  const [main, popup] = ["A", "B"].map((c) => c.repeat(32));
+  const closed = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) {
+      const id = req.url.split("/").pop();
+      closed.push(id);
+      setTimeout(() => res.end("{}"), 120);
+      return;
+    }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([main, popup].map((id) => ({ id, type: "page" }))));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16297, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16296, { CDP_PORT: "16297" }));
+  const id = await c.join("Claude");
+  await c.call("/api/activity", { session: id, text: "Working" });
+  await c.call("/api/session/target", { id, target: main });
+  const ending = c.call("/api/session/end", { id });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const beat = await c.call("/api/session/beat", { id, tabs: [main, popup] });
+  assert.deepEqual(beat, { status: 200, closing: true });
+  assert.deepEqual((await c.view()).sessions, []);
+  const during = await c.call("/api/health");
+  assert.equal(during.closingSessions, 1);
+  assert.equal(during.sessions, 0);
+  assert.deepEqual(await ending, { status: 200, ok: true, verified: true });
+  assert.deepEqual(closed, [main, popup]);
+  const after = await c.call("/api/health");
+  assert.equal(after.sessions, 0);
+  assert.equal(after.closingSessions, 0);
+});
+
+test("a tab that never closes hits the teardown deadline and records an incident", async (t) => {
+  const main = "A".repeat(32);
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) { res.writeHead(500, { "Content-Type": "application/json" }); return res.end("{}"); }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([{ id: main, type: "page" }]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16299, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16298, { CDP_PORT: "16299", RIDEALONG_CLOSE_DEADLINE_MS: "250" }));
+  const id = await c.join("Claude");
+  await c.call("/api/session/target", { id, target: main });
+  const result = await c.call("/api/session/end", { id, tabs: [main] });
+  assert.deepEqual(result, { status: 200, ok: true, verified: false });
+  const health = await c.call("/api/health");
+  assert.equal(health.sessions, 0);
+  assert.equal(health.closingSessions, 0);
+  assert.equal(health.cleanupIncidents, 1);
 });

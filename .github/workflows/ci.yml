@@ -16,13 +16,23 @@ jobs:
         working-directory: viewer
       - run: npm test
         working-directory: viewer
+      - name: Shared
+        run: node --test shared/test/*.test.mjs
+      - name: Supervisor
+        run: node --test docker/test/*.test.mjs
       - name: Bridge
         run: node --test mcp/test/*.test.mjs
+      - name: Driver
+        run: cargo test --locked
+        working-directory: driver
       - name: Syntax
         run: |
           node --check mcp/ridealong-mcp.mjs
           node --check ridealong-cursor/background.js
           node --check ridealong-cursor/cursor.js
+          node --check docker/supervise.mjs
+          node --check viewer/server.mjs
+          for file in shared/*.mjs; do node --check "$file"; done
       - name: Shell
         run: shellcheck --severity=warning docker/ridealong-mcp scripts/remove-host-install
       - name: Package

@@ -10,6 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import webpush from "web-push";
 import { WebSocketServer } from "ws";
+import { createLedgerStore } from "../shared/ledger.mjs";
+import { SESSION_STATUS, retryWithBackoff, sleep } from "../shared/session-runtime.mjs";
 
 const HOST = process.env.VIEWER_HOST || "127.0.0.1";
 const PORT = Number(process.env.VIEWER_PORT || 6086);
@@ -25,6 +27,63 @@ const MODES = new Set(["auto", "watch", "control"]);
 const state = { mode: "auto", turns: [], activity: [] };
 const sessions = new Map();
 const streams = new Set();
+
+const ledgerStore = createLedgerStore({ dir: process.env.RIDEALONG_LEDGER_DIR || "/tmp/ridealong/ledger" });
+let ledgerWarned = false;
+const warnLedger = (err) => {
+  if (ledgerWarned) return;
+  ledgerWarned = true;
+  console.error(`ledger: ${err?.message ?? err}`);
+};
+const ledgerWrite = (record) => {
+  try { return ledgerStore.write(record); } catch (err) { warnLedger(err); return null; }
+};
+const ledgerRemove = (id) => {
+  try { ledgerStore.remove(id); } catch (err) { warnLedger(err); }
+};
+const TARGET_RE = /^[A-Z0-9]+$/i;
+const normalizeTabs = (tabs) => Array.isArray(tabs)
+  ? tabs.filter((t) => typeof t === "string" && TARGET_RE.test(t)).slice(0, 100)
+  : [];
+const mergeSessionTabs = (session, tabs) => {
+  const before = session.tabs ?? [];
+  const next = [...new Set([...before, ...normalizeTabs(tabs)])];
+  session.tabs = next;
+  return next.length !== before.length;
+};
+const sessionTabsList = (session) => [...new Set([
+  session.target,
+  ...(session.tabs ?? []),
+].filter((t) => typeof t === "string" && TARGET_RE.test(t)))];
+const persistSession = (session, overrides = {}) => {
+  if (!session?.id) return null;
+  const record = {
+    v: 1,
+    id: session.id,
+    label: session.label,
+    mode: state.mode,
+    status: session.status ?? SESSION_STATUS.ACTIVE,
+    createdAt: session.createdAt ?? session.seen ?? Date.now(),
+    updatedAt: Date.now(),
+    closingAt: session.closingAt ?? null,
+    target: session.target ?? null,
+    tabs: sessionTabsList(session),
+    pids: session.pids ?? [],
+    pgids: session.pgids ?? [],
+    windows: session.windows ?? [],
+    inputState: session.inputState ?? { keys: [], buttons: [], drag: null },
+    overlays: session.overlays ?? [],
+    scratchDirs: session.scratchDirs ?? [],
+    clipboard: session.clipboard ?? null,
+    portals: session.portals ?? [],
+    turns: state.turns.filter((t) => t.session === session.id).map((t) => t.id),
+    closeAttempts: session.closeAttempts ?? 0,
+    incidents: session.incidents ?? [],
+    ...overrides,
+  };
+  return ledgerWrite(record);
+};
+
 let waiters = [];
 let nextTurn = Date.now(); // never reused, so an agent can tell a restart from an answer
 const answered = new Map(); // turn id to whether the human blocked it
@@ -38,12 +97,24 @@ const AGENT_START_MS = Number(process.env.AGENT_START_MS ?? 20000); // a session
 const expectAgentTab = (ms = AGENT_TAB_MS) => { agentTabsUntil = Date.now() + ms; };
 
 const ACTIVE_MS = 30000;
-const SESSION_LOST_MS = 35000; // no heartbeat for this long means the agent died
+const SESSION_LOST_MS = (() => {
+  const n = Number(process.env.RIDEALONG_SESSION_LOST_MS ?? 15000);
+  return Number.isFinite(n) && n > 0 ? n : 15000;
+})(); // no heartbeat for this long means the agent died
+const LOST_CHECK_MS = Math.min(5000, Math.max(250, Math.floor(SESSION_LOST_MS / 3)));
+const CLOSE_DEADLINE_MS = (() => {
+  const n = Number(process.env.RIDEALONG_CLOSE_DEADLINE_MS ?? 8000);
+  return Number.isFinite(n) && n > 0 ? n : 8000;
+})();
+const CLOSE_BACKOFF_BASE_MS = 100;
+const CLOSE_BACKOFF_MAX_MS = 500;
 // An agent client can keep a finished session alive for days, heartbeat and all.
 // After this long without doing anything it leaves the list; 0 keeps it there.
 const IDLE_HIDE_MS = Number(process.env.RIDEALONG_IDLE_HIDE_MIN ?? 15) * 60000;
-const listed = (x) => x.text && (!IDLE_HIDE_MS || Date.now() - x.at < IDLE_HIDE_MS || state.turns.some((t) => t.session === x.id));
-const active = () => [...sessions.values()].filter((x) => x.text && Date.now() - x.at < ACTIVE_MS);
+const isClosing = (x) => x?.status === SESSION_STATUS.CLOSING;
+const isOpenSession = (x) => Boolean(x) && !isClosing(x);
+const listed = (x) => isOpenSession(x) && x.text && (!IDLE_HIDE_MS || Date.now() - x.at < IDLE_HIDE_MS || state.turns.some((t) => t.session === x.id));
+const active = () => [...sessions.values()].filter((x) => isOpenSession(x) && x.text && Date.now() - x.at < ACTIVE_MS);
 
 // One session owns the screen at a time, so parallel agents don't flip tabs.
 // A new handover comes forward once; after that the human decides where to look.
@@ -55,11 +126,12 @@ const pickFollowed = () => {
     pinned = true;
     return;
   }
-  if (pinned && (followed === null || sessions.has(followed))) return;
+  const followedOpen = isOpenSession(sessions.get(followed));
+  if (pinned && (followed === null || followedOpen)) return;
   pinned = false;
   const live = active();
-  if (live.some((x) => x.id === followed)) return;
-  followed = live.sort((a, b) => b.at - a.at)[0]?.id ?? followed;
+  if (followedOpen && live.some((x) => x.id === followed)) return;
+  followed = live.sort((a, b) => b.at - a.at)[0]?.id ?? (followedOpen ? followed : null);
 };
 
 // Brings a session's tab forward straight away, over the browser's debugging port.
@@ -72,33 +144,187 @@ const activateTab = () => {
 };
 
 // An agent that was killed can't say goodbye, so sessions must keep checking in.
-const closeTab = async (target) => {
-  const cdp = (route, init) => fetch(`http://127.0.0.1:${CDP_PORT}/json/${route}`, { signal: AbortSignal.timeout(1000), ...init });
+// A session stays in the `closing` state until its tabs are verified closed (or
+// the teardown deadline expires), never dropping state before the tabs are gone.
+const isCdpUnreachable = (err) => {
+  if (err?.name === "TimeoutError" || err?.name === "AbortError") return false;
+  const code = err?.code ?? err?.cause?.code;
+  if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH") return true;
+  // Node's fetch reports refused/bad ports as TypeError: fetch failed.
+  return err instanceof TypeError && /fetch failed/i.test(err.message);
+};
+const cdpTimeout = (deadline) => Math.max(100, Math.min(1000, deadline - Date.now()));
+const cdpFetch = async (route, init, deadline) => {
   try {
-    // Closing the last tab would quit Brave for everyone.
-    const open = (await (await cdp("list")).json()).filter((t) => t.type === "page");
-    if (open.length === 1) await cdp("new", { method: "PUT" });
-    await cdp(`close/${target}`);
-  } catch { /* Brave is down, and the tab with it */ }
+    return await fetch(`http://127.0.0.1:${CDP_PORT}/json/${route}`, {
+      signal: AbortSignal.timeout(cdpTimeout(deadline)),
+      ...init,
+    });
+  } catch (err) {
+    if (isCdpUnreachable(err)) {
+      throw Object.assign(new Error(`CDP unreachable: ${err.message}`), { unreachable: true, cause: err });
+    }
+    throw err;
+  }
 };
-// One at a time, so closeTab can see when it is down to the last one.
-const closeTabs = async (targets) => {
-  for (const target of targets) await closeTab(target);
+const listPages = async (deadline) => {
+  const res = await cdpFetch("list", {}, deadline);
+  if (!res.ok) throw new Error(`CDP /json/list returned ${res.status}`);
+  const data = await res.json().catch(() => []);
+  return Array.isArray(data)
+    ? data.filter((t) => t && typeof t.id === "string" && (!t.type || t.type === "page"))
+    : [];
 };
-const dropSession = (id, { closeItsTab = false } = {}) => {
+const sessionTargetSet = (session) => {
+  const targets = new Set();
+  if (typeof session.target === "string" && TARGET_RE.test(session.target)) targets.add(session.target);
+  for (const tab of session.tabs ?? []) if (typeof tab === "string" && TARGET_RE.test(tab)) targets.add(tab);
+  return targets;
+};
+const discoverPopups = async (session, deadline) => {
+  let open;
+  try {
+    open = await listPages(deadline);
+  } catch {
+    return false;
+  }
+  const targets = sessionTargetSet(session);
+  let adopted = false;
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const page of open) {
+      if (page.openerId && targets.has(page.openerId) && !targets.has(page.id)) {
+        targets.add(page.id);
+        adopted = mergeSessionTabs(session, [page.id]) || adopted;
+        grew = true;
+      }
+    }
+  }
+  if (adopted) persistSession(session);
+  return true;
+};
+const closeTargetOnce = async (target, deadline) => {
+  const open = await listPages(deadline);
+  if (!open.some((t) => t.id === target)) return;
+  // Closing the last tab would quit Brave for everyone.
+  if (open.length === 1) {
+    const blank = await cdpFetch("new", { method: "PUT" }, deadline);
+    if (!blank.ok) throw new Error(`CDP /json/new returned ${blank.status}`);
+  }
+  let closeError = null;
+  try {
+    const res = await cdpFetch(`close/${target}`, {}, deadline);
+    if (res.status === 200 || res.ok) return;
+    closeError = new Error(`CDP close ${target} returned ${res.status}`);
+  } catch (err) {
+    if (err?.unreachable) throw err;
+    closeError = err;
+  }
+  // A failed close may still have removed the target, or Brave may be gone.
+  try {
+    const after = await listPages(deadline);
+    if (!after.some((t) => t.id === target)) return;
+  } catch (err) {
+    if (err?.unreachable) return;
+  }
+  throw closeError ?? new Error(`CDP close ${target} failed`);
+};
+let cleanupIncidents = 0;
+const recordIncident = (session, message) => {
+  cleanupIncidents += 1;
+  console.error(`teardown ${session.id}: ${message}`);
+  session.incidents = [...(session.incidents ?? []), { at: Date.now(), message }];
+};
+const runSessionTeardown = async (session, { closeItsTab }) => {
+  let verified = true;
+  try {
+    if (closeItsTab) {
+      const deadline = Date.now() + CLOSE_DEADLINE_MS;
+      const closed = new Set();
+      const failed = new Map();
+      for (;;) {
+        if (Date.now() >= deadline) break;
+        if (!sessionTargetSet(session).size) break;
+        await discoverPopups(session, deadline);
+        const pending = [...sessionTargetSet(session)].filter((t) => !closed.has(t));
+        if (!pending.length) break;
+        for (const target of pending) {
+          if (Date.now() >= deadline) break;
+          if (closed.has(target)) continue;
+          try {
+            await retryWithBackoff(async () => {
+              session.closeAttempts = (session.closeAttempts ?? 0) + 1;
+              await closeTargetOnce(target, deadline);
+            }, {
+              attempts: 3,
+              baseMs: CLOSE_BACKOFF_BASE_MS,
+              maxMs: CLOSE_BACKOFF_MAX_MS,
+              shouldRetry: (err, attempt) => {
+                if (err?.unreachable) return false;
+                const delay = Math.min(CLOSE_BACKOFF_MAX_MS, CLOSE_BACKOFF_BASE_MS * 2 ** (attempt - 1));
+                return Date.now() + delay < deadline;
+              },
+            });
+            closed.add(target);
+            failed.delete(target);
+          } catch (err) {
+            if (err?.unreachable) {
+              closed.add(target);
+              failed.delete(target);
+            } else {
+              failed.set(target, err?.message ?? String(err));
+            }
+          }
+        }
+        if (Date.now() >= deadline) break;
+        const remaining = [...sessionTargetSet(session)].filter((t) => !closed.has(t));
+        if (!remaining.length) continue; // one more pass discovers any late popup, then breaks when none remain
+        await sleep(Math.min(100, Math.max(0, deadline - Date.now())));
+      }
+      const unresolved = [...sessionTargetSet(session)].filter((t) => !closed.has(t));
+      if (unresolved.length) {
+        verified = false;
+        const detail = unresolved.map((t) => `${t}${failed.has(t) ? ` (${failed.get(t)})` : ""}`).join(", ");
+        recordIncident(session, `tabs still open at deadline: ${detail}`);
+      }
+    }
+  } catch (err) {
+    verified = false;
+    recordIncident(session, `teardown failed: ${err?.message ?? err}`);
+  } finally {
+    session.status = SESSION_STATUS.VERIFIED;
+    persistSession(session);
+    ledgerRemove(session.id);
+    sessions.delete(session.id);
+    state.turns = state.turns.filter((t) => t.session !== session.id);
+    publish();
+  }
+  return { verified };
+};
+const beginSessionTeardown = (id, { closeItsTab = true, extraTabs = [] } = {}) => {
   const session = sessions.get(id);
-  if (!session) return;
-  sessions.delete(id);
-  if (closeItsTab) closeTabs([...new Set([session.target, ...session.tabs ?? []])].filter(Boolean));
+  if (!session) return Promise.resolve({ verified: true });
+  const merged = mergeSessionTabs(session, extraTabs);
+  if (isClosing(session) && session.teardownPromise) {
+    if (merged) persistSession(session);
+    return session.teardownPromise;
+  }
+  session.status = SESSION_STATUS.CLOSING;
+  session.closingAt = Date.now();
   state.turns = state.turns.filter((t) => t.session !== id);
+  persistSession(session);
+  publish();
+  const promise = runSessionTeardown(session, { closeItsTab });
+  session.teardownPromise = promise;
+  return promise;
 };
 let shownSessions = "";
 setInterval(() => {
-  const lost = [...sessions.values()].filter((x) => Date.now() - x.seen > SESSION_LOST_MS);
-  lost.forEach((x) => dropSession(x.id, { closeItsTab: true }));
+  const lost = [...sessions.values()].filter((x) => !isClosing(x) && !x.teardownPromise && Date.now() - x.seen > SESSION_LOST_MS);
+  lost.forEach((x) => { beginSessionTeardown(x.id, { closeItsTab: true }).catch(() => {}); });
   const shown = [...sessions.values()].filter(listed).map((x) => x.id).join();
   if (lost.length || shown !== shownSessions) publish();
-}, 5000).unref();
+}, LOST_CHECK_MS).unref();
 
 // Brave can freeze without exiting, and then nothing but a restart helps.
 const BRAVE_CHECK_MS = 5000;
@@ -127,7 +353,8 @@ const held = (session) => state.mode === "control" && (!session || followed === 
 const place = (turn) => turn === state.turns[0] ? { front: true, left: Math.max(0, turn.deadline - Date.now()) } : { front: false, left: null };
 const locked = () => state.mode === "watch" || (state.mode === "auto" && !state.turns.length);
 const view = () => {
-  const current = sessions.get(followed);
+  const rawCurrent = sessions.get(followed);
+  const current = isOpenSession(rawCurrent) ? rawCurrent : null;
   return {
     mode: state.mode, turn: state.turns[0] ?? null, waiting: Math.max(0, state.turns.length - 1),
     agent: current?.text ? { name: current.label, text: current.text, at: current.at } : null,
@@ -307,7 +534,16 @@ const api = {
     const ping = setInterval(() => res.write(": ping\n\n"), 20000);
     req.on("close", () => { clearInterval(ping); streams.delete(res); });
   },
-  "GET /api/health": (req, res) => json(res, braveDown() ? 503 : 200, { version: process.env.RIDEALONG_VERSION || "dev", sessions: sessions.size }),
+  "GET /api/health": (req, res) => {
+    const all = [...sessions.values()];
+    const closingSessions = all.filter((x) => isClosing(x)).length;
+    json(res, braveDown() ? 503 : 200, {
+      version: process.env.RIDEALONG_VERSION || "dev",
+      sessions: all.length - closingSessions,
+      closingSessions,
+      cleanupIncidents,
+    });
+  },
   "POST /api/brave/restart": (req, res) => {
     if (!braveDown()) return json(res, 409, { error: "Brave is responding" });
     // The supervisor starts it again.
@@ -354,11 +590,16 @@ const api = {
       name = n === 1 ? base : `${base} ${n}`;
     }
     // Random ids are never reused, so a wrapper can tell a restart from a 404.
-    const session = { id: crypto.randomUUID(), label: name, text: "", at: 0, seen: Date.now() };
+    const session = {
+      id: crypto.randomUUID(), label: name, text: "", at: 0, seen: Date.now(),
+      status: SESSION_STATUS.ACTIVE, createdAt: Date.now(), closingAt: null,
+      tabs: [], closeAttempts: 0, incidents: [],
+    };
     // Its last status and tab come back too, so it shows in the dropdown at once.
     if (typeof text === "string" && text) { session.text = clip(text, 80); session.at = Date.now(); }
     if (typeof target === "string" && /^[A-Z0-9]+$/i.test(target)) session.target = target;
     sessions.set(session.id, session);
+    persistSession(session);
     expectAgentTab(AGENT_START_MS);
     json(res, 200, { id: session.id, label: session.label });
   },
@@ -373,7 +614,9 @@ const api = {
     if (current && typeof target === "string" && /^[A-Z0-9]+$/i.test(target)) {
       // A tab has one owner: two sessions that grab a fresh tab at once can't share it.
       if ([...sessions.values()].some((s) => s !== current && s.target === target)) return json(res, 409, { taken: true });
+      if (isClosing(current) && current.target && current.target !== target) mergeSessionTabs(current, [current.target]);
       current.target = target;
+      persistSession(current);
       expectAgentTab();
       // Put back whatever the human was looking at.
       activated = null;
@@ -382,17 +625,29 @@ const api = {
     json(res, 200, {});
   },
   "POST /api/session/end": async (req, res) => {
-    const { id } = await readBody(req);
-    dropSession(id);
+    const { id, tabs } = await readBody(req);
+    // alreadyClosed is only a hint: the viewer still verifies and closes stragglers.
+    const result = await beginSessionTeardown(id, { closeItsTab: true, extraTabs: tabs });
     publish();
-    json(res, 200, {});
+    json(res, 200, { ok: true, verified: result?.verified !== false });
   },
   "POST /api/session/beat": async (req, res) => {
     const { id, tabs } = await readBody(req);
     const current = sessions.get(id);
-    if (current) current.seen = Date.now();
-    // Every tab it owns, popups too: all of them close if the agent dies.
-    if (current && Array.isArray(tabs)) current.tabs = tabs.filter((t) => typeof t === "string" && /^[A-Z0-9]+$/i.test(t)).slice(0, 100);
+    if (isClosing(current)) {
+      // A beat during teardown only updates resources: it never revives the session.
+      if (Array.isArray(tabs)) {
+        mergeSessionTabs(current, tabs);
+        persistSession(current);
+      }
+      return json(res, 200, { closing: true });
+    }
+    if (current) {
+      current.seen = Date.now();
+      // Every tab it owns, popups too: all of them close if the agent dies.
+      if (Array.isArray(tabs)) current.tabs = normalizeTabs(tabs);
+      persistSession(current);
+    }
     json(res, current ? 200 : 404, {});
   },
   "POST /api/activity": async (req, res) => {

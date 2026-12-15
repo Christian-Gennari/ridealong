@@ -9,8 +9,10 @@
 // RIDEALONG_PLAIN=1 turns all of it off and forwards everything untouched.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { killProcessGroup, retryWithBackoff } from "../shared/session-runtime.mjs";
 
 const argv = process.argv.slice(2);
 const split = argv.indexOf("--");
@@ -91,12 +93,50 @@ const HANDOVER_TOOL = {
   },
 };
 
-const child = spawn(cmd, cmdArgs, { stdio: ["pipe", "pipe", "inherit"] });
-child.on("exit", (code) => process.exit(code ?? 1));
-child.on("error", (e) => { console.error(e.message); process.exit(1); });
+const IS_WINDOWS = process.platform === "win32";
+let finishing = false;
+// On POSIX the Playwright child is its own process-group leader, so teardown can
+// kill it together with every grandchild it spawned.
+const child = spawn(cmd, cmdArgs, { stdio: ["pipe", "pipe", "inherit"], detached: !IS_WINDOWS });
+child.on("exit", (code) => { if (finishing) return; process.exit(code ?? 1); });
+child.on("error", (e) => { if (finishing) return; console.error(e.message); process.exit(1); });
 
 const toClient = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 const toChild = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
+
+// Best-effort registration with the container subreaper init, when it is there.
+const notifyInit = (op, sid = sessionId) => {
+  if (PLAIN || !sid || !child.pid) return Promise.resolve(false);
+  const sock = process.env.RIDEALONG_INIT_SOCK || (fs.existsSync("/tmp/ridealong/init.sock") ? "/tmp/ridealong/init.sock" : "");
+  if (!sock) return Promise.resolve(false);
+  try {
+    if (!fs.existsSync(sock)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finishSend = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(ok);
+      };
+      let socket;
+      try { socket = net.createConnection(sock); } catch { finishSend(false); return; }
+      socket.unref?.();
+      timer = setTimeout(() => { try { socket.destroy(); } catch { /* ignore */ } finishSend(false); }, 300);
+      timer.unref?.();
+      socket.on("error", () => finishSend(false));
+      socket.on("connect", () => {
+        try {
+          socket.write(`${JSON.stringify({ op, session: sid, pgid: child.pid })}\n`, () => {
+            try { socket.end(); } catch { /* ignore */ }
+            finishSend(true);
+          });
+        } catch { finishSend(false); }
+      });
+    });
+  } catch { return Promise.resolve(false); }
+};
 
 let nextId = 0;
 const pending = new Map();
@@ -155,6 +195,7 @@ const register = () => (session ??= viewer("/api/session", { body: { agent: AGEN
   .then((r) => {
     label = r.label;
     sessionId = r.id;
+    notifyInit("register");
     beat ??= setInterval(heartbeat, Number(process.env.RIDEALONG_BEAT_MS || 10000)).unref();
     if (tabReady) announce();
     return r.id;
@@ -182,6 +223,7 @@ const TARGET_CODE = `async (page) => {
   return targetInfo.targetId;
 }`;
 const announce = async () => {
+  ensurePopupDiscovery();
   const id = await session;
   if (id && myTarget) await viewer("/api/session/target", { body: { id, target: myTarget } }).catch(() => {});
 };
@@ -232,8 +274,13 @@ const adoptPopups = (pagesNow) => {
 // One last look for popups before the session's tabs are closed.
 const syncPopups = async () => {
   if (!ownTargets.size) return;
-  adoptPopups(await allTargets());
-  adoptPopups((await pages().catch(() => [])).map((t) => ({ id: t.id, opener: t.openerId })));
+  await Promise.race([
+    (async () => {
+      adoptPopups(await allTargets(1500));
+      adoptPopups((await pages().catch(() => [])).map((t) => ({ id: t.id, opener: t.openerId })));
+    })(),
+    sleep(2000),
+  ]);
 };
 
 // The tab list the agent sees: only its own tabs, numbered 0..n-1 in browser order.
@@ -310,6 +357,55 @@ const pinTab = async () => {
 const pages = async () => {
   const res = await fetch(`${CDP}/json/list`, { signal: AbortSignal.timeout(1000) });
   return (await res.json()).filter((t) => t.type === "page");
+};
+
+// Best-effort continuous popup discovery: a lightweight browser-level CDP
+// subscription adopts pages opened by one of this session's targets before the
+// next heartbeat. It never blocks or fails a tool call.
+let popupSocket = null;
+let popupDiscoveryStarting = false;
+let popupMessageId = 0;
+const closePopupDiscovery = () => {
+  const socket = popupSocket;
+  popupSocket = null;
+  if (!socket) return;
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onerror = null;
+  socket.onclose = null;
+  try { socket.close(); } catch { /* already closed */ }
+};
+const ensurePopupDiscovery = () => {
+  if (PLAIN || popupSocket || popupDiscoveryStarting || !ownTargets.size || typeof WebSocket === "undefined") return;
+  popupDiscoveryStarting = true;
+  (async () => {
+    try {
+      const { webSocketDebuggerUrl } = await (await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(1000) })).json();
+      if (!webSocketDebuggerUrl || typeof WebSocket === "undefined" || popupSocket || !ownTargets.size) return;
+      const socket = new WebSocket(webSocketDebuggerUrl);
+      popupSocket = socket;
+      socket.onopen = () => {
+        try {
+          socket.send(JSON.stringify({ id: ++popupMessageId, method: "Target.setDiscoverTargets", params: { discover: true } }));
+        } catch { /* best effort */ }
+      };
+      socket.onmessage = (e) => {
+        let msg;
+        try { msg = JSON.parse(e.data); } catch { return; }
+        const info = msg.params?.targetInfo;
+        if (!info || info.type !== "page" || !info.openerId) return;
+        if (msg.method !== "Target.targetCreated" && msg.method !== "Target.targetInfoChanged") return;
+        if (ownTargets.has(info.openerId) && !ownTargets.has(info.targetId)) ownTargets.add(info.targetId);
+      };
+      socket.onerror = () => {
+        if (popupSocket === socket) popupSocket = null;
+        try { socket.close(); } catch { /* already closed */ }
+      };
+      socket.onclose = () => {
+        if (popupSocket === socket) popupSocket = null;
+      };
+    } catch { /* CDP WebSocket absent or unreachable: heartbeat and teardown still handle popups */ }
+  })().finally(() => { popupDiscoveryStarting = false; });
 };
 
 // Frees Playwright from a call that won't end by reloading the session's own tab
@@ -427,6 +523,7 @@ const adoptNew = async (before, url) => {
     }
     ownTargets.add(t.id);
     myTarget = t.id;
+    ensurePopupDiscovery();
     return true;
   }
   // Every fresh tab belongs to someone else.
@@ -471,10 +568,15 @@ const resetTabState = () => {
 };
 
 // Closes our tabs by id over CDP: Playwright's "current" tab may be another session's.
+const closeOneOwnTab = (id) => retryWithBackoff(async () => {
+  const res = await fetch(`${CDP}/json/close/${id}`, { signal: AbortSignal.timeout(1000) });
+  if (res.ok || res.status === 404) return;
+  throw new Error(`CDP close ${id}: ${res.status}`);
+}, { attempts: 3, baseMs: 100, maxMs: 500 }).catch(() => {});
 const closeOwnTabs = async (ids) => {
   if (!ids.length) return;
-  await keepBraveOpen(ids);
-  await Promise.all(ids.map((id) => fetch(`${CDP}/json/close/${id}`, { signal: AbortSignal.timeout(1000) }).catch(() => {})));
+  await keepBraveOpen(ids).catch(() => {});
+  await Promise.all(ids.map(closeOneOwnTab));
 };
 
 // Says whether this session is the one on screen (true when the viewer can't tell).
@@ -607,17 +709,20 @@ let releasing = null;
 let notice = null;
 const release = async () => {
   const id = session;
-  await syncPopups();
-  const ids = [...ownTargets];
-  const hadTab = Boolean(ownTab);
+  const registeredId = sessionId;
   clearInterval(beat);
   beat = null;
+  closePopupDiscovery();
+  await syncPopups().catch(() => {});
+  const ids = [...ownTargets];
+  const hadTab = Boolean(ownTab);
   session = null;
   sessionId = null;
   resetTabState();
-  if (hadTab) await closeOwnTabs(ids);
+  if (hadTab || ids.length) await closeOwnTabs(ids);
   const ended = await id;
-  if (ended) await viewer("/api/session/end", { body: { id: ended } }).catch(() => {});
+  if (ended) await viewer("/api/session/end", { body: { id: ended, tabs: ids, alreadyClosed: true }, timeoutMs: 4000 }).catch(() => {});
+  await notifyInit("unregister", registeredId);
   if (hadTab) notice = `Ridealong closed your old tab after ${IDLE_RELEASE_MINUTES} idle minutes. ` +
     "You're in a new tab now: navigate again and take a new snapshot.";
 };
@@ -1035,19 +1140,32 @@ const handover = async (msg, { reason }) => {
 };
 
 // The session's over: give back its tab and its place in the viewer.
-let finishing = false;
+// Teardown is ordered: clear timers/subscriptions, discover popups, close the
+// owned tabs, tell the viewer (which verifies), then kill the whole child group.
 async function finish() {
   if (finishing) return;
   finishing = true;
-  const id = await session;
+  clearInterval(beat);
+  beat = null;
+  closePopupDiscovery();
+  const idPromise = session;
   await syncPopups().catch(() => {});
-  await Promise.allSettled([
-    ownTab ? closeOwnTabs([...ownTargets]) : null,
-    id ? viewer("/api/session/end", { body: { id } }) : null,
-  ]);
-  child.stdin.end();
-  // Playwright normally exits when its input ends. If it doesn't, don't leave it behind.
-  setTimeout(() => { child.kill(); process.exit(0); }, 500);
+  const ids = [...ownTargets];
+  await closeOwnTabs(ids);
+  let id = null;
+  try { id = await idPromise; } catch { /* ignore */ }
+  if (id) {
+    await viewer("/api/session/end", { body: { id, tabs: ids, alreadyClosed: true }, timeoutMs: 4000 }).catch(() => {});
+  }
+  await notifyInit("unregister");
+  try { child.stdin.end(); } catch { /* already closed */ }
+  if (IS_WINDOWS) {
+    try { child.kill(); } catch { /* already gone */ }
+  } else {
+    const outcome = await killProcessGroup(child.pid, { termMs: 500 }).catch(() => ({ alive: true, escalated: false }));
+    if (outcome?.alive) { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
+  }
+  process.exit(0);
 }
 
 createInterface({ input: process.stdin }).on("line", (line) => {

@@ -8,3 +8,8 @@
 !mcp/ridealong-mcp.mjs
 !ridealong-cursor
 !docker
+!driver/Cargo.toml
+!driver/Cargo.lock
+!driver/src
+!shared/*.mjs
+driver/target

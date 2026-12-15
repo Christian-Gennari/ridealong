@@ -1,3 +1,9 @@
+FROM rust:1-bookworm AS driver-build
+WORKDIR /build/driver
+COPY driver/Cargo.toml driver/Cargo.lock ./
+COPY driver/src src
+RUN cargo build --release --locked
+
 FROM node:24-bookworm-slim
 
 # Changing this refreshes Brave. See "ridealong update".
@@ -27,9 +33,11 @@ RUN cd viewer && npm ci --omit=dev --silent --no-audit --no-fund \
 COPY viewer/server.mjs viewer/
 COPY viewer/public viewer/public
 COPY mcp/ridealong-mcp.mjs mcp/
+COPY shared shared
 COPY ridealong-cursor ridealong-cursor
 COPY docker/supervise.mjs ./
 COPY docker/ridealong-mcp /usr/local/bin/ridealong-mcp
+COPY --from=driver-build /build/driver/target/release/ridealong-desktop /usr/local/bin/ridealong-desktop
 
 # Brave keeps running a cached background script unless its file name changes,
 # even across version bumps, so every build gets a new name.
@@ -39,7 +47,8 @@ RUN STAMP=$(date +%s) \
 
 ARG VERSION=dev
 ARG BUILT=0
-ENV RIDEALONG_VERSION=$VERSION RIDEALONG_BUILT=$BUILT HOME=/tmp/home DISPLAY=:99
+ENV RIDEALONG_VERSION=$VERSION RIDEALONG_BUILT=$BUILT HOME=/tmp/home DISPLAY=:99 RIDEALONG_INIT_SOCK=/tmp/ridealong/init.sock
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
   CMD curl -fsS -m 4 http://127.0.0.1:9222/json/version >/dev/null && curl -fsS -m 4 "http://127.0.0.1:${VIEWER_PORT:-6086}/api/health" >/dev/null
+ENTRYPOINT ["/usr/local/bin/ridealong-desktop", "init", "--registry-sock", "/tmp/ridealong/init.sock", "--"]
 CMD ["node", "/app/supervise.mjs"]

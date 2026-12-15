@@ -4,10 +4,23 @@
 // process shares, like sessions sharing one Brave: { pages: [{ id, url }], next }.
 // Each process has its own "current" page, and when the current one closes it moves
 // to its neighbour in the shared list, which may belong to another session.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createInterface } from "node:readline";
 
 const FILE = process.env.FAKE_BROWSER;
+
+// Optional lingering grandchild for the process-group cleanup test. It ignores
+// SIGTERM, so only the bridge's SIGKILL escalation to the process group ends it.
+// It writes the PID file itself after installing the SIGTERM handler, so tests
+// never signal it before it is ready.
+if (process.env.FAKE_GRANDCHILD_PID_FILE) {
+  const script = "const fs = require('node:fs');" +
+    "process.on('SIGTERM', () => {});" +
+    "fs.writeFileSync(process.env.FAKE_GRANDCHILD_PID_FILE, JSON.stringify({ child: process.ppid, grand: process.pid }));" +
+    "setInterval(() => {}, 1000);";
+  spawn(process.execPath, ["-e", script], { stdio: "ignore" });
+}
 let memory = { pages: [], next: 0 };
 const load = () => (FILE && fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, "utf8")) : memory);
 // Written through a rename, so another fake process never reads half a file.
