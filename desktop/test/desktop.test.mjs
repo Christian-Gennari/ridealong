@@ -135,6 +135,12 @@ const createDefaultHandler = () => {
         return { restored: false };
       case "release_input":
         return { ok: true, released: true };
+      case "overlay_annotate":
+        return { ok: true, annotations: params.annotations, replace: params.replace };
+      case "overlay_clear":
+        return { ok: true, cleared: true };
+      case "overlay_status":
+        return { ok: true, tutoring: params.tutoring, text: params.text };
       case "session_cleanup":
         return { ok: true, closedWindows: params.windowIds || [] };
       case "lease_set":
@@ -426,7 +432,7 @@ test("desktop tools expose capabilities, screenshot, snapshot and window lists",
 
   assert.ok(isDesktopTool("desktop_click"));
   assert.ok(!isDesktopTool("browser_click"));
-  assert.equal(DESKTOP_TOOLS.length, 18);
+  assert.equal(DESKTOP_TOOLS.length, 22);
   assert.deepEqual(
     DESKTOP_TOOLS.map((tool) => tool.name).sort(),
     [
@@ -434,7 +440,8 @@ test("desktop tools expose capabilities, screenshot, snapshot and window lists",
       "desktop_double_click", "desktop_right_click", "desktop_move", "desktop_drag",
       "desktop_scroll", "desktop_type", "desktop_key", "desktop_windows", "desktop_focus",
       "desktop_close_window", "desktop_launch", "desktop_clipboard", "desktop_wait",
-      "desktop_handover",
+      "desktop_handover", "desktop_annotate", "desktop_explain", "desktop_stop",
+      "ridealong_handover",
     ].sort(),
   );
 
@@ -663,6 +670,157 @@ test("prepareSessionScratch creates a private home, shared bookmark and ledger e
   assert.deepEqual(record.scratchDirs, [first.sessionDir]);
 
   assert.throws(() => adapter.prepareSessionScratch("../escape"), (err) => err.code === DESKTOP_ERROR.INVALID_ARGS);
+});
+
+test("desktop_explain enters tutoring mode, blocks mutating input and allows annotations until disabled", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const tutoringChanges = [];
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter: {},
+    getLeaseToken: () => "lease-tutor",
+    onTutoringChange: async (change) => { tutoringChanges.push(change); },
+  });
+
+  const entered = parseToolJson(await handle("desktop_explain", {
+    sessionId: "sess-tutor",
+    enabled: true,
+    caption: "Watch the menu",
+    steps: ["Open File", "Choose Save"],
+  }));
+  assert.equal(entered.tutoring, true);
+  assert.equal(entered.caption, "Watch the menu");
+  assert.deepEqual(entered.steps, ["Open File", "Choose Save"]);
+  assert.equal(entered.displayed, true);
+  assert.deepEqual(tutoringChanges[0], { sessionId: "sess-tutor", tutoring: true, caption: "Watch the menu" });
+  assert.equal(fake.findCalls("overlay_status").at(-1).params.tutoring, true);
+  assert.equal(fake.findCalls("overlay_annotate").at(-1).params.annotations[0].kind, "steps");
+
+  // Annotations work while tutoring is enabled.
+  const annotated = parseToolJson(await handle("desktop_annotate", {
+    sessionId: "sess-tutor",
+    replace: true,
+    annotations: [{ kind: "circle", x: 10, y: 20, radius: 8, label: "Here" }],
+  }));
+  assert.equal(annotated.annotations[0].kind, "circle");
+  assert.equal(annotated.annotations[0].radius, 8);
+  assert.equal(annotated.annotations[0].color, "#38bdf8");
+  assert.equal(annotated.annotations[0].ttlMs, 10000);
+  assert.equal(annotated.replace, true);
+  const lastAnnotate = fake.findCalls("overlay_annotate").at(-1);
+  assert.equal(lastAnnotate.params.replace, true);
+  assert.equal(lastAnnotate.params.annotations[0].label, "Here");
+
+  const INPUT_METHODS = ["click", "move", "drag", "scroll", "type_text", "key", "focus_window", "close_window", "clipboard_set"];
+  const inputCalls = () => fake.calls.filter((call) => INPUT_METHODS.includes(call.method)).length;
+  const beforeInputs = inputCalls();
+  const mutating = [
+    ["desktop_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
+    ["desktop_double_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
+    ["desktop_right_click", { sessionId: "sess-tutor", x: 1, y: 2 }],
+    ["desktop_move", { sessionId: "sess-tutor", x: 1, y: 2 }],
+    ["desktop_drag", { sessionId: "sess-tutor", from: { x: 1, y: 2 }, to: { x: 3, y: 4 } }],
+    ["desktop_scroll", { sessionId: "sess-tutor", deltaY: 10 }],
+    ["desktop_type", { sessionId: "sess-tutor", text: "hello" }],
+    ["desktop_key", { sessionId: "sess-tutor", key: "Enter" }],
+    ["desktop_focus", { sessionId: "sess-tutor", windowId: "0x1" }],
+    ["desktop_close_window", { sessionId: "sess-tutor", windowId: "0x1" }],
+    ["desktop_launch", { sessionId: "sess-tutor", app: process.execPath }],
+    ["desktop_clipboard", { sessionId: "sess-tutor", action: "set", text: "x" }],
+  ];
+  for (const [name, args] of mutating) {
+    await assert.rejects(
+      handle(name, args),
+      (err) => err instanceof DesktopError &&
+        err.code === DESKTOP_ERROR.CONTROL_LOCKED &&
+        /Session is in tutoring mode; mutating input is blocked/.test(err.message),
+      name,
+    );
+  }
+  assert.equal(inputCalls(), beforeInputs, "no mutating input reached the driver while tutoring");
+
+  // Read-only tools, screenshots, snapshots, clipboard get and annotate still work.
+  const caps = parseToolJson(await handle("desktop_capabilities", { sessionId: "sess-tutor" }));
+  assert.equal(caps.backend, "x11");
+  const shot = await handle("desktop_screenshot", { sessionId: "sess-tutor" });
+  assert.equal(shot.content[0].type, "image");
+  const snapshot = parseToolJson(await handle("desktop_snapshot", { sessionId: "sess-tutor" }));
+  assert.equal(snapshot.focusedWindowId, "0x1");
+  const windows = parseToolJson(await handle("desktop_windows", { sessionId: "sess-tutor" }));
+  assert.equal(windows.windows.length, 2);
+  const waited = parseToolJson(await handle("desktop_wait", { ms: 0 }));
+  assert.equal(waited.waitedMs, 0);
+  const clipboard = parseToolJson(await handle("desktop_clipboard", { sessionId: "sess-tutor", action: "get" }));
+  assert.equal(clipboard.text, "original clipboard");
+
+  // Clearing annotations is also allowed in tutoring mode.
+  const cleared = parseToolJson(await handle("desktop_annotate", { sessionId: "sess-tutor", clear: true }));
+  assert.equal(cleared.clear, true);
+  assert.equal(fake.findCalls("overlay_clear").length, 1);
+
+  const exited = parseToolJson(await handle("desktop_explain", { sessionId: "sess-tutor", enabled: false }));
+  assert.equal(exited.tutoring, false);
+  assert.deepEqual(tutoringChanges.at(-1), { sessionId: "sess-tutor", tutoring: false, caption: "" });
+  assert.equal(fake.findCalls("overlay_status").at(-1).params.tutoring, false);
+
+  const clicked = parseToolJson(await handle("desktop_click", { sessionId: "sess-tutor", x: 1, y: 2 }));
+  assert.equal(clicked.ok, true);
+  assert.equal(fake.findCalls("click").length, 1);
+});
+
+test("desktop_annotate validates annotations, desktop_stop cleans up and ridealong_handover is canonical", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const stops = [];
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter: {},
+    getLeaseToken: () => "lease",
+    onHandover: async ({ reason }) => ({ handedOver: true, reason }),
+    onStop: async (info) => { stops.push(info); },
+  });
+
+  const beforeOverlay = fake.calls.length;
+  await assert.rejects(
+    handle("desktop_annotate", { sessionId: "sess-1", annotations: [{ kind: "bogus" }] }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+  await assert.rejects(
+    handle("desktop_annotate", { sessionId: "sess-1" }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+  assert.equal(fake.calls.length, beforeOverlay, "invalid annotations fail before calling the driver");
+
+  const steps = parseToolJson(await handle("desktop_annotate", {
+    sessionId: "sess-1",
+    annotations: [{ kind: "steps", steps: ["One", "Two"], ttlMs: 5000 }],
+  }));
+  assert.equal(steps.annotations[0].kind, "steps");
+  assert.deepEqual(steps.annotations[0].steps, ["One", "Two"]);
+  assert.equal(steps.annotations[0].ttlMs, 5000);
+  assert.equal(fake.findCalls("overlay_annotate").at(-1).params.annotations[0].id, "ann-1");
+
+  const stopped = parseToolJson(await handle("desktop_stop", { sessionId: "sess-1", reason: "wrong window" }));
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.releasedInput, true);
+  assert.equal(stopped.clearedOverlay, true);
+  const released = fake.findCalls("release_input").at(-1);
+  assert.equal(released.params.sessionId, "sess-1");
+  assert.equal(released.params.reason, "wrong window");
+  const clearCall = fake.findCalls("overlay_clear").at(-1);
+  assert.equal(clearCall.params.sessionId, "sess-1");
+  assert.deepEqual(stops, [{ sessionId: "sess-1", reason: "wrong window" }]);
+
+  assert.ok(isDesktopTool("ridealong_handover"));
+  const canonical = parseToolJson(await handle("ridealong_handover", { reason: "Enter the 2FA code" }));
+  assert.deepEqual(canonical, { handedOver: true, reason: "Enter the 2FA code" });
+  const legacy = parseToolJson(await handle("desktop_handover", { reason: "Enter the 2FA code" }));
+  assert.deepEqual(legacy, canonical);
 });
 
 test("desktop_launch records pid/pgid, spawns a process group and cleans up child, grandchild, clipboard and scratch", async (t) => {

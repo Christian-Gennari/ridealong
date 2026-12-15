@@ -57,6 +57,11 @@ export const DESKTOP_METHODS = Object.freeze([
   "human_status",
   "clear_human_active",
   "events_poll",
+  "overlay_annotate",
+  "overlay_clear",
+  "overlay_cursor",
+  "overlay_status",
+  "overlay_bar",
 ]);
 
 const KNOWN_ERROR_CODES = new Set(Object.values(DESKTOP_ERROR));

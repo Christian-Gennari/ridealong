@@ -132,6 +132,14 @@ impl X11Backend {
         self.has_xshm
     }
 
+    pub fn has_shape(&self) -> bool {
+        use x11rb::protocol::shape::ConnectionExt as _;
+        match self.conn.shape_query_version() {
+            Ok(cookie) => cookie.reply().is_ok(),
+            Err(_) => false,
+        }
+    }
+
     pub fn screen_size(&mut self) -> Result<(u32, u32), DriverError> {
         let geometry = self
             .conn

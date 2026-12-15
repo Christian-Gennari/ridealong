@@ -657,7 +657,7 @@ fn x11_driver_serves_under_xvfb() {
     assert_eq!(capabilities["height"], 768);
     assert_eq!(capabilities["atspi"], false);
     assert_eq!(capabilities["xtest"], true);
-    assert_eq!(capabilities["overlay"], false);
+    assert_eq!(capabilities["overlay"], true);
     assert!(capabilities["xshm"].is_boolean());
 
     let screenshot = client.result("screenshot", Some(json!({"sessionId": "s1"})));

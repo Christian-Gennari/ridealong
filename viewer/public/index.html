@@ -28,6 +28,7 @@
         <span class="who"><span id="who">Connecting</span><span class="who-note" id="who-note"></span></span>
         <span class="what" id="what"></span>
       </div>
+      <span class="badge tutoring-badge" id="tutoring-badge" title="Tutoring mode" hidden>Tutoring</span>
     </div>
     <div class="picker" id="picker" hidden>
       <button class="picker-button" id="picker-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="picker-list">
@@ -88,6 +89,10 @@
   <div class="workspace">
     <main>
       <div id="screen"></div>
+      <section class="needs-you" id="needs-you-panel" aria-label="Needs you" hidden>
+        <h2 class="needs-you-title">Needs you</h2>
+        <ul id="needs-you-list"></ul>
+      </section>
       <div class="notice" id="notice">Connecting</div>
       <form class="typer" id="typer">
         <input id="typer-text" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type into the browser" aria-label="Type into the browser">
@@ -155,6 +160,21 @@
         </section>
 
         <section>
+          <h3>Guardrails</h3>
+          <div class="group-card">
+            <div class="field">
+              <span>Strictness</span>
+              <div class="segments compact" id="strictness-select" role="radiogroup" aria-label="Policy strictness">
+                <button type="button" role="radio" data-strictness="standard" aria-checked="false">Standard</button>
+                <button type="button" role="radio" data-strictness="careful" aria-checked="false">Careful</button>
+                <button type="button" role="radio" data-strictness="strict" aria-checked="false">Strict</button>
+              </div>
+            </div>
+          </div>
+          <p class="hint" id="strictness-hint"></p>
+        </section>
+
+        <section>
           <h3>Ask before acting on</h3>
           <div class="group-card">
             <form class="rule-form" id="rule-form">
@@ -207,6 +227,15 @@
         <button class="link" id="reconnect">Reconnect</button>
       </footer>
     </aside>
+  </div>
+
+  <div class="control-bar" id="control-bar" role="toolbar" aria-label="Agent controls" hidden>
+    <button class="ghost" id="control-takeover" type="button">Take over</button>
+    <button class="ghost" id="control-handback" type="button">Hand back</button>
+    <button class="panic" id="control-stop" type="button" aria-label="Stop the agent">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      <span>Stop</span>
+    </button>
   </div>
 
   <script type="module" src="/app.js"></script>

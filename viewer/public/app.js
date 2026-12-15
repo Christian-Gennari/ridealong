@@ -319,6 +319,86 @@ $("rule-form").addEventListener("submit", (e) => {
   $("rule-host").value = "";
 });
 
+const STRICTNESS_HINTS = {
+  standard: "Pauses purchases, payments, destructive commands, security settings and host escalation.",
+  careful: "Also pauses external sends, file deletes, package installs and privileged commands.",
+  strict: "Pauses every consequential action, broad app launches and all host-mode mutations.",
+};
+const renderStrictness = () => {
+  const current = view?.strictness ?? "standard";
+  document.querySelectorAll("[data-strictness]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.strictness === current));
+  });
+  $("strictness-hint").textContent = STRICTNESS_HINTS[current] ?? "";
+};
+document.querySelectorAll("[data-strictness]").forEach((b) => {
+  b.addEventListener("click", () => {
+    post("/api/strictness", { strictness: b.dataset.strictness }).catch(() => {});
+  });
+});
+
+const actionClassLabel = (value) => String(value ?? "").replace(/_/g, " ");
+const renderNeedsYou = () => {
+  const items = view?.needsYou ?? [];
+  $("needs-you-panel").hidden = items.length === 0;
+  if (!items.length) {
+    $("needs-you-list").replaceChildren();
+    return;
+  }
+  $("needs-you-list").replaceChildren(...items.map((item) => {
+    const card = el("li", "needs-you-card");
+    card.append(el("div", "needs-you-head",
+      orbFor(item.sessionLabel || "Agent"),
+      el("span", "needs-you-who", item.sessionLabel || "Agent")));
+    const meta = el("div", "needs-you-app");
+    meta.append(el("b", "", item.app || (item.kind === "handover" || item.kind === "ask" ? "Handover" : "Desktop")));
+    if (item.actionClass) meta.append(el("span", "badge action-class", actionClassLabel(item.actionClass)));
+    card.append(meta);
+    if (item.reason) card.append(el("p", "", item.reason));
+    const answer = (decision) => post("/api/turn/answer", { id: item.id, decision }).catch(() => {});
+    const actions = el("div", "needs-you-actions");
+    const allow = el("button", "primary", "Allow");
+    allow.type = "button";
+    allow.addEventListener("click", () => answer("allow"));
+    const allowSession = el("button", "ghost", "Allow for session");
+    allowSession.type = "button";
+    allowSession.addEventListener("click", () => answer("allow_session"));
+    const block = el("button", "ghost", "Block");
+    block.type = "button";
+    block.addEventListener("click", () => answer("block"));
+    actions.append(allow, allowSession, block);
+    card.append(actions);
+    return card;
+  }));
+};
+
+const renderTutoring = () => {
+  const followed = view?.sessions?.find((x) => x.followed);
+  const active = Boolean(view?.tutoring ?? followed?.tutoring);
+  const badge = $("tutoring-badge");
+  badge.hidden = !active;
+  const caption = view?.tutoringCaption ?? followed?.tutoringCaption ?? "";
+  badge.title = caption ? `Tutoring mode: ${caption}` : "Tutoring mode";
+};
+
+const showControlBar = (open) => { $("control-bar").hidden = !open; };
+const toggleControlBar = () => showControlBar($("control-bar").hidden);
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    toggleControlBar();
+  }
+});
+$("control-takeover").addEventListener("click", () => {
+  post("/api/mode", { mode: "control" }).catch(() => {});
+});
+$("control-handback").addEventListener("click", () => {
+  post("/api/mode", { mode: "auto" }).catch(() => {});
+});
+$("control-stop").addEventListener("click", () => {
+  post("/api/panic", { reason: "Stop button" }).catch(() => {});
+});
+
 const renderTurnClock = () => {
   const turn = view?.turn;
   if (!turn) return;
@@ -494,6 +574,8 @@ const render = () => {
     $("what").replaceChildren();
     $("human-banner").hidden = true;
     $("panic-btn").hidden = true;
+    $("needs-you-panel").hidden = true;
+    $("tutoring-badge").hidden = true;
     return;
   }
   const { mode, turn, agent } = view;
@@ -539,6 +621,9 @@ const render = () => {
   $("stale").textContent = view.staleDays ? `· Brave is ${view.staleDays} days old. Run ridealong update` : "";
   renderActivity();
   renderRules();
+  renderStrictness();
+  renderNeedsYou();
+  renderTutoring();
   if (!turn) document.title = "Ridealong";
 };
 

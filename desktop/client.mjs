@@ -31,6 +31,11 @@ const RPC_METHOD_TO_CLIENT = Object.freeze({
   human_status: "humanStatus",
   clear_human_active: "clearHumanActive",
   events_poll: "eventsPoll",
+  overlay_annotate: "overlayAnnotate",
+  overlay_clear: "overlayClear",
+  overlay_cursor: "overlayCursor",
+  overlay_status: "overlayStatus",
+  overlay_bar: "overlayBar",
 });
 
 export function createDesktopClient({

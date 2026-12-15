@@ -12,6 +12,7 @@ import webpush from "web-push";
 import { WebSocketServer } from "ws";
 import { createDesktopClient } from "../desktop/client.mjs";
 import { createLedgerStore } from "../shared/ledger.mjs";
+import { isValidStrictness } from "../shared/policy.mjs";
 import { SESSION_STATUS, retryWithBackoff, sleep } from "../shared/session-runtime.mjs";
 import { createRfbFilter } from "./rfb-filter.mjs";
 
@@ -27,10 +28,46 @@ const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
 const HOST_MODE = process.env.HOST_MODE === "1" || process.env.RIDEALONG_MODE === "host";
-const STRICTNESS_VALUES = new Set(["standard", "careful", "strict"]);
+const strictnessFile = (() => {
+  if (process.env.RIDEALONG_STRICTNESS_FILE) return process.env.RIDEALONG_STRICTNESS_FILE;
+  const dirs = [
+    process.env.RIDEALONG_STATE_DIR,
+    process.env.STATE_DIR,
+    process.env.RULES_FILE ? path.dirname(process.env.RULES_FILE) : "",
+    process.env.PUSH_FILE ? path.dirname(process.env.PUSH_FILE) : "",
+    process.env.RIDEALONG_PROFILE || "",
+    "/profile",
+  ].filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return path.join(dir, "ridealong-strictness.json");
+      }
+    } catch { /* keep looking */ }
+  }
+  return "";
+})();
+const loadStrictness = () => {
+  if (!strictnessFile) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(strictnessFile, "utf8"));
+    const value = typeof raw === "string" ? raw : raw?.strictness;
+    if (isValidStrictness(value)) return value;
+  } catch { /* first start */ }
+  return null;
+};
+const persistStrictness = (value) => {
+  if (!strictnessFile || !isValidStrictness(value)) return;
+  try {
+    fs.writeFileSync(`${strictnessFile}.tmp`, JSON.stringify({ strictness: value }));
+    fs.renameSync(`${strictnessFile}.tmp`, strictnessFile);
+  } catch { /* best effort */ }
+};
 const INITIAL_STRICTNESS = (() => {
+  const persisted = loadStrictness();
+  if (persisted) return persisted;
   const raw = String(process.env.RIDEALONG_STRICTNESS || process.env.HOST_STRICTNESS || "").trim();
-  if (STRICTNESS_VALUES.has(raw)) return raw;
+  if (isValidStrictness(raw)) return raw;
   return HOST_MODE ? "strict" : "standard";
 })();
 const state = {
@@ -110,6 +147,7 @@ const persistSession = (session, overrides = {}) => {
 let waiters = [];
 let nextTurn = Date.now(); // never reused, so an agent can tell a restart from an answer
 const answered = new Map(); // turn id to whether the human blocked it
+const turnAnswers = new Map(); // turn id to the full approval decision
 let followed = null; // the session whose tab is in front
 let pinned = false;  // the human chose this, so don't move on when it goes quiet
 let shownTurn = null; // the handover we've already brought forward
@@ -136,7 +174,8 @@ const CLOSE_BACKOFF_MAX_MS = 500;
 const IDLE_HIDE_MS = Number(process.env.RIDEALONG_IDLE_HIDE_MIN ?? 15) * 60000;
 const isClosing = (x) => x?.status === SESSION_STATUS.CLOSING;
 const isOpenSession = (x) => Boolean(x) && !isClosing(x);
-const listed = (x) => isOpenSession(x) && x.text && (!IDLE_HIDE_MS || Date.now() - x.at < IDLE_HIDE_MS || state.turns.some((t) => t.session === x.id));
+const listed = (x) => isOpenSession(x) && (x.text || x.at > 0)
+  && (!IDLE_HIDE_MS || Date.now() - x.at < IDLE_HIDE_MS || state.turns.some((t) => t.session === x.id));
 const active = () => [...sessions.values()].filter((x) => isOpenSession(x) && x.text && Date.now() - x.at < ACTIVE_MS);
 
 // One session owns the screen at a time, so parallel agents don't flip tabs.
@@ -434,6 +473,23 @@ const clearHumanPause = () => {
   return changed;
 };
 
+const buildNeedsYou = () => state.turns.map((turn, index) => {
+  const session = sessions.get(turn.session);
+  return {
+    id: turn.id,
+    sessionId: turn.session,
+    sessionLabel: session?.label ?? turn.agent,
+    kind: turn.kind,
+    reason: turn.reason,
+    tool: turn.tool ?? null,
+    app: turn.app || turn.host || null,
+    actionClass: turn.actionClass ?? null,
+    classes: Array.isArray(turn.classes) ? [...turn.classes] : [],
+    createdAt: turn.at,
+    position: index,
+  };
+});
+
 const view = () => {
   const rawCurrent = sessions.get(followed);
   const current = isOpenSession(rawCurrent) ? rawCurrent : null;
@@ -445,6 +501,8 @@ const view = () => {
       id: x.id, label: x.label, followed: x.id === followed, text: x.text, at: x.at,
       needsYou: state.turns.some((t) => t.session === x.id),
       activeWindow: x.activeWindow ?? null,
+      tutoring: x.tutoring === true,
+      tutoringCaption: x.tutoringCaption ?? "",
     })),
     elsewhere: followed === null && pinned,
     turnHere: state.turns[0]?.session === followed,
@@ -455,6 +513,9 @@ const view = () => {
     panicActive: state.panicActive,
     panicReason: state.panicReason,
     strictness: state.strictness,
+    needsYou: buildNeedsYou(),
+    tutoring: current?.tutoring === true,
+    tutoringCaption: current?.tutoringCaption ?? "",
     hostState: pauseFields().state,
     braveDown: braveDown(), version: process.env.RIDEALONG_VERSION || "dev",
     rules, staleDays: imageAge() > BRAVE_STALE_DAYS ? Math.floor(imageAge()) : 0,
@@ -594,10 +655,13 @@ const pushEndpoint = (value) => {
 };
 
 const pushTurn = (turn) => {
-  const approval = turn.kind === "approval";
+  const approval = turn.kind === "approval" || turn.kind === "approve";
+  const where = turn.host || turn.app || "";
   const payload = JSON.stringify({
     title: approval ? `Allow ${turn.agent}?` : `Your turn: ${turn.agent}`,
-    body: approval ? `${turn.agent} wants to click and type on ${turn.host}.` : turn.reason,
+    body: approval
+      ? (turn.host ? `${turn.agent} wants to click and type on ${turn.host}.` : `${turn.agent} wants to run ${turn.actionClass ?? "an action"}${where ? ` in ${where}` : ""}.`)
+      : turn.reason,
   });
   for (const subscription of pushState.subscriptions) {
     webpush.sendNotification(subscription, payload, { TTL: 600, urgency: "high" }).catch((e) => {
@@ -668,6 +732,21 @@ const api = {
     savePush();
     json(res, 200, {});
   },
+  "GET /api/strictness": (req, res) => json(res, 200, { strictness: state.strictness }),
+  "POST /api/strictness": async (req, res) => {
+    const body = await readBody(req);
+    const next = body?.strictness;
+    if (!isValidStrictness(next)) {
+      return json(res, 400, { error: "invalid_strictness", strictness: state.strictness });
+    }
+    const changed = next !== state.strictness;
+    state.strictness = next;
+    persistStrictness(state.strictness);
+    if (changed) log("You", `Strictness set to ${state.strictness}`);
+    publish();
+    json(res, 200, { ok: true, strictness: state.strictness });
+  },
+  "GET /api/needs-you": (req, res) => json(res, 200, { needsYou: buildNeedsYou() }),
   "GET /api/rules": (req, res) => json(res, 200, { hosts: rules }),
   "POST /api/rules": async (req, res) => {
     const { hosts } = await readBody(req);
@@ -679,10 +758,10 @@ const api = {
   },
   "GET /api/gate": async (req, res, url) => {
     const session = url.searchParams.get("session");
-    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, ...pauseFields() });
+    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, strictness: state.strictness, ...pauseFields() });
     if (held(session)) await nextChange();
-    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, ...pauseFields() });
-    json(res, 200, { go: !held(session), leaseToken, ...pauseFields() });
+    if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, strictness: state.strictness, ...pauseFields() });
+    json(res, 200, { go: !held(session), leaseToken, strictness: state.strictness, ...pauseFields() });
   },
   "POST /api/control/lease": async (req, res) => {
     const { sessionId } = await readBody(req);
@@ -702,6 +781,11 @@ const api = {
     state.panicActive = true;
     state.panicReason = reasonText;
     state.panicAt = Date.now();
+    const stopped = state.turns.splice(0);
+    for (const turn of stopped) {
+      answered.set(turn.id, true);
+      turnAnswers.set(turn.id, { decision: "stop", blocked: true, at: state.panicAt });
+    }
     log("You", reasonText ? `Pressed Stop: ${clip(reasonText, 60)}` : "Pressed Stop", { panic: true });
     driverPanic(reasonText).catch(() => {});
     syncDriverLease();
@@ -754,7 +838,7 @@ const api = {
     const session = {
       id: crypto.randomUUID(), label: name, text: "", at: 0, seen: Date.now(),
       status: SESSION_STATUS.ACTIVE, createdAt: Date.now(), closingAt: null,
-      tabs: [], closeAttempts: 0, incidents: [],
+      tabs: [], closeAttempts: 0, incidents: [], tutoring: false, tutoringCaption: "",
     };
     // Its last status and tab come back too, so it shows in the dropdown at once.
     if (typeof text === "string" && text) { session.text = clip(text, 80); session.at = Date.now(); }
@@ -784,6 +868,24 @@ const api = {
       activateTab();
     }
     json(res, 200, {});
+  },
+  "POST /api/session/tutoring": async (req, res) => {
+    const body = await readBody(req);
+    const id = body?.sessionId ?? body?.session ?? body?.id;
+    const current = sessions.get(id);
+    if (!current) return json(res, 404, {});
+    const tutoring = body?.tutoring === true || body?.tutoring === "true" || body?.tutoring === 1;
+    current.tutoring = tutoring;
+    current.tutoringCaption = tutoring ? clip(body?.caption, 160) : "";
+    current.at = Date.now();
+    log(current.label, tutoring ? "Tutoring mode on" : "Tutoring mode off", { session: id, tutoring });
+    publish();
+    json(res, 200, {
+      ok: true,
+      sessionId: id,
+      tutoring: current.tutoring,
+      caption: current.tutoringCaption,
+    });
   },
   "POST /api/session/end": async (req, res) => {
     const { id, tabs } = await readBody(req);
@@ -853,13 +955,114 @@ const api = {
     publish();
     json(res, 200, { ok: true });
   },
+  "POST /api/turn": async (req, res) => {
+    const body = await readBody(req);
+    const session = body?.session ?? body?.sessionId;
+    const current = sessions.get(session);
+    if (!current) return json(res, 404, {});
+    const rawKind = clip(body?.kind, 20).toLowerCase();
+    const kind = ["approve", "approval", "ask", "handover"].includes(rawKind) ? rawKind : "handover";
+    const at = Date.now();
+    const classes = Array.isArray(body?.classes)
+      ? body.classes.filter((item) => typeof item === "string" && item.trim()).map((item) => clip(item, 60)).slice(0, 20)
+      : [];
+    const turn = {
+      id: ++nextTurn,
+      session,
+      agent: current.label,
+      reason: clip(body?.reason, 200) || (kind === "approve" || kind === "approval" ? "Approval required" : ""),
+      at,
+      limit: (Number(body?.minutes) || 10) * 60000,
+      deadline: null,
+      kind,
+      host: clip(body?.host, 80),
+      ...(body?.signature ? { signature: clip(body.signature, 512) } : {}),
+      ...(body?.tool ? { tool: clip(body.tool, 80) } : {}),
+      ...(body?.app ? { app: clip(body.app, 120) } : {}),
+      ...(body?.actionClass ? { actionClass: clip(body.actionClass, 60) } : {}),
+      ...(classes.length ? { classes } : {}),
+    };
+    state.turns.push(turn);
+    current.text = "Waiting for you";
+    current.at = at;
+    const approval = kind === "approve" || kind === "approval";
+    log(turn.agent, approval
+      ? `Wants to act on ${turn.app || turn.host || turn.tool || "an action"}`
+      : `Asked you: ${turn.reason}`, {
+      ask: true,
+      session,
+      turn: turn.id,
+      ...(turn.actionClass ? { actionClass: turn.actionClass } : {}),
+    });
+    notify(turn);
+    pushTurn(turn);
+    if (!publish()) syncDriverLease();
+    json(res, 200, { id: turn.id, ...place(turn) });
+  },
+  "GET /api/turn/wait": async (req, res, url) => {
+    const id = Number(url.searchParams.get("id"));
+    if (state.turns.some((t) => t.id === id)) await nextChange();
+    const turn = state.turns.find((t) => t.id === id);
+    const open = Boolean(turn);
+    const answer = turnAnswers.get(id);
+    const done = Boolean(answer) || answered.has(id);
+    const blocked = answer ? answer.blocked === true : answered.get(id) === true;
+    const decision = answer?.decision ?? (done ? (blocked ? "block" : "allow") : null);
+    json(res, 200, {
+      done,
+      blocked,
+      allowed: done && !blocked,
+      decision,
+      lost: !open && !done,
+      ...(turn ? place(turn) : {}),
+    });
+  },
+  "POST /api/turn/answer": async (req, res) => {
+    const body = await readBody(req);
+    const id = body?.id;
+    const rawDecision = body?.decision ?? body?.answer ?? body?.action
+      ?? (body?.blocked === true ? "block" : body?.blocked === false ? "allow" : "");
+    const decision = clip(rawDecision, 30).toLowerCase();
+    if (!["allow", "allow_session", "block", "decline", "done", "stop"].includes(decision)) {
+      return json(res, 400, { error: "invalid_decision" });
+    }
+    const blocked = decision === "block" || decision === "decline" || decision === "stop";
+    const turn = state.turns.find((t) => t.id === id);
+    if (turn) {
+      state.turns = state.turns.filter((t) => t !== turn);
+      answered.set(turn.id, blocked);
+      turnAnswers.set(turn.id, { decision, blocked, at: Date.now() });
+      const asker = sessions.get(turn.session);
+      if (asker) { asker.text = "Carrying on"; asker.at = Date.now(); }
+      const approval = turn.kind === "approval" || turn.kind === "approve";
+      const where = turn.host || turn.app || "";
+      let text;
+      if (approval) {
+        const verb = blocked ? "Blocked" : "Allowed";
+        text = `${verb} ${turn.agent}${where ? `${turn.host ? " on " : " in "}${where}` : ""}${decision === "allow_session" ? " for this session" : ""}`;
+      } else {
+        text = blocked ? "Declined" : "Handed back";
+      }
+      log("You", text, { session: turn.session, answers: turn.id, waited: Date.now() - turn.at });
+    }
+    if (!state.turns.length) pinned = false;
+    if (state.mode === "control" && !state.turns.length) state.mode = "auto";
+    clearHumanPause();
+    if (!publish()) syncDriverLease();
+    json(res, 200, { ok: true, id, decision, answered: Boolean(turn) });
+  },
   "POST /api/handover": async (req, res) => {
-    const { session, reason, minutes, kind, host } = await readBody(req);
+    const { session, reason, minutes, kind, host, tool, app, actionClass, classes, signature } = await readBody(req);
     const current = sessions.get(session);
     if (!current) return json(res, 404, {});
     const at = Date.now();
     const turn = { id: ++nextTurn, session, agent: current.label, reason: clip(reason, 140), at, limit: (Number(minutes) || 10) * 60000, deadline: null,
-      kind: kind === "approval" ? "approval" : "handover", host: clip(host, 80) };
+      kind: kind === "approval" ? "approval" : "handover", host: clip(host, 80),
+      ...(signature ? { signature: clip(signature, 512) } : {}),
+      ...(tool ? { tool: clip(tool, 80) } : {}),
+      ...(app ? { app: clip(app, 120) } : {}),
+      ...(actionClass ? { actionClass: clip(actionClass, 60) } : {}),
+      ...(Array.isArray(classes) && classes.length ? { classes: classes.filter((c) => typeof c === "string").slice(0, 20) } : {}) };
     state.turns.push(turn);
     current.text = "Waiting for you";
     current.at = at;
@@ -891,9 +1094,10 @@ const api = {
     if (turn) {
       state.turns = state.turns.filter((t) => t !== turn);
       answered.set(turn.id, Boolean(blocked));
+      turnAnswers.set(turn.id, { decision: blocked ? "block" : "allow", blocked: Boolean(blocked), at: Date.now() });
       const asker = sessions.get(turn.session);
       if (asker) { asker.text = "Carrying on"; asker.at = Date.now(); }
-      log("You", turn.kind !== "approval" ? (blocked ? "Declined" : "Handed back") : `${blocked ? "Blocked" : "Allowed"} ${turn.agent} on ${turn.host}`,
+      log("You", turn.kind !== "approval" && turn.kind !== "approve" ? (blocked ? "Declined" : "Handed back") : `${blocked ? "Blocked" : "Allowed"} ${turn.agent} on ${turn.host}`,
         { session: turn.session, answers: turn.id, waited: Date.now() - turn.at });
     }
     if (!state.turns.length) pinned = false;

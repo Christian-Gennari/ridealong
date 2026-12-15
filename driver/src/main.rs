@@ -2,6 +2,7 @@ mod atspi;
 mod evdev;
 mod init;
 mod keeper;
+mod overlay;
 mod panic;
 mod rpc;
 mod session;

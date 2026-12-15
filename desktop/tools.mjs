@@ -2,9 +2,11 @@
 import {
   DESKTOP_ERROR,
   DesktopError,
+  MUTATING_DESKTOP_TOOLS,
   normalizeKeyName,
   validateCoords,
 } from "../shared/desktop-protocol.mjs";
+import { ANNOTATION_KINDS, normalizeAnnotation } from "../shared/overlay-protocol.mjs";
 import { sleep } from "../shared/session-runtime.mjs";
 
 const sessionProp = {
@@ -280,6 +282,81 @@ export const DESKTOP_TOOLS = [
       required: ["reason"],
     },
   },
+  {
+    name: "desktop_annotate",
+    description: "Draw click-through annotations (circle, arrow, box, label, highlight or steps) on the desktop overlay. Allowed in normal and tutoring mode; set clear to true to remove existing annotations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+        annotations: {
+          type: "array",
+          description: "Annotations to draw. Each has a kind and optional label, text, steps, ref or pixel geometry.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              kind: { type: "string", enum: [...ANNOTATION_KINDS] },
+              label: { type: "string" },
+              text: { type: "string" },
+              steps: { type: "array", items: { type: "string" } },
+              ref: { type: "string" },
+              color: { type: "string" },
+              strokeWidth: { type: "number" },
+              ttlMs: { type: "number" },
+              x: { type: "number" },
+              y: { type: "number" },
+              width: { type: "number" },
+              height: { type: "number" },
+              radius: { type: "number" },
+              fromX: { type: "number" },
+              fromY: { type: "number" },
+              toX: { type: "number" },
+              toY: { type: "number" },
+            },
+            required: ["kind"],
+          },
+        },
+        replace: { type: "boolean", description: "Replace existing annotations instead of appending." },
+        clear: { type: "boolean", description: "Clear existing annotations for this session." },
+      },
+    },
+  },
+  {
+    name: "desktop_explain",
+    description: "Enter tutoring mode to watch, annotate and explain without touching input. While tutoring is enabled all mutating desktop input is refused; call with enabled: false to leave tutoring mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+        enabled: { type: "boolean", description: "True to enter tutoring mode (default), false to leave it." },
+        caption: { type: "string", description: "Optional short caption shown on the overlay and viewer." },
+        steps: { type: "array", items: { type: "string" }, description: "Optional ordered explanation steps." },
+      },
+    },
+  },
+  {
+    name: "desktop_stop",
+    description: "Stop the current agent action cleanly: release held input, clear the session overlay and ask the viewer to pause the agent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: sessionProp,
+        reason: { type: "string", description: "Optional short reason shown in the viewer." },
+      },
+    },
+  },
+  {
+    name: "ridealong_handover",
+    description: "Canonical handover tool. Hand control to the human for a 2FA code, CAPTCHA, password or decision; waits until they hand back.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "One short line: what you need from them." },
+      },
+      required: ["reason"],
+    },
+  },
 ];
 
 const DESKTOP_TOOL_NAMES = new Set(DESKTOP_TOOLS.map((tool) => tool.name));
@@ -326,6 +403,9 @@ export function createDesktopToolHandler({
   adapter,
   onHandover,
   getLeaseToken,
+  isTutoring,
+  onTutoringChange,
+  onStop,
   sessionId: defaultSessionId,
 } = {}) {
   if (!driver || typeof driver.request !== "function" && typeof driver.call !== "function") {
@@ -335,6 +415,18 @@ export function createDesktopToolHandler({
   const callDriver = (method, params = {}, options) => {
     if (typeof driver.request === "function") return driver.request(method, params, options);
     return driver.call(method, params, options);
+  };
+
+  const callOverlay = (rpcMethod, clientMethod, params) => {
+    if (typeof driver[clientMethod] === "function") return driver[clientMethod](params);
+    return callDriver(rpcMethod, params);
+  };
+
+  const localTutoring = new Set();
+  const sessionInTutoring = (sessionId) => {
+    if (typeof sessionId !== "string" || !sessionId) return false;
+    if (localTutoring.has(sessionId)) return true;
+    return typeof isTutoring === "function" && Boolean(isTutoring(sessionId));
   };
 
   const resolveSessionId = (args, { required = true } = {}) => {
@@ -407,6 +499,16 @@ export function createDesktopToolHandler({
       return adapter.recordClipboardWrite(sessionId, { previousText, writtenText });
     }
     return null;
+  };
+
+  const handover = async (args) => {
+    const reason = requireString(args.reason, "reason", { allowEmpty: true });
+    if (typeof onHandover !== "function") {
+      throw new DesktopError(DESKTOP_ERROR.UNSUPPORTED, "Human handover is not available");
+    }
+    const result = await onHandover({ reason });
+    if (result === undefined || result === null) return jsonContent({ handedOver: true, reason });
+    return jsonContent(result);
   };
 
   const handlers = {
@@ -687,13 +789,167 @@ export function createDesktopToolHandler({
     },
 
     async desktop_handover(args) {
-      const reason = requireString(args.reason, "reason", { allowEmpty: true });
-      if (typeof onHandover !== "function") {
-        throw new DesktopError(DESKTOP_ERROR.UNSUPPORTED, "Human handover is not available");
+      return handover(args);
+    },
+
+    async ridealong_handover(args) {
+      return handover(args);
+    },
+
+    async desktop_annotate(args) {
+      const sessionId = resolveSessionId(args);
+      const rawAnnotations = args.annotations;
+      if (rawAnnotations !== undefined && !Array.isArray(rawAnnotations)) {
+        throw invalid("annotations must be an array");
       }
-      const result = await onHandover({ reason });
-      if (result === undefined || result === null) return jsonContent({ handedOver: true, reason });
-      return jsonContent(result);
+      let annotations = [];
+      if (rawAnnotations !== undefined) {
+        try {
+          annotations = rawAnnotations.map((raw, index) => normalizeAnnotation(raw, index));
+        } catch (err) {
+          throw invalid(err?.message || "invalid annotation");
+        }
+      }
+      const clear = args.clear === true;
+      const replace = args.replace === true;
+      if (!clear && annotations.length === 0) {
+        throw invalid("annotations must contain at least one annotation unless clear is true");
+      }
+      const out = { sessionId, annotations, replace, clear };
+      if (clear) {
+        out.cleared = await callOverlay("overlay_clear", "overlayClear", { sessionId });
+      }
+      if (annotations.length > 0) {
+        out.result = await callOverlay("overlay_annotate", "overlayAnnotate", {
+          sessionId,
+          annotations,
+          replace,
+        });
+      }
+      return jsonContent(out);
+    },
+
+    async desktop_explain(args) {
+      const sessionId = resolveSessionId(args);
+      let enabled = true;
+      if (args.enabled !== undefined) {
+        if (typeof args.enabled !== "boolean") throw invalid("enabled must be a boolean");
+        enabled = args.enabled;
+      }
+      let caption;
+      if (args.caption !== undefined) {
+        if (typeof args.caption !== "string") throw invalid("caption must be a string");
+        caption = args.caption.trim().slice(0, 240);
+      }
+      let steps;
+      if (args.steps !== undefined) {
+        if (!Array.isArray(args.steps) || args.steps.some((step) => typeof step !== "string")) {
+          throw invalid("steps must be an array of strings");
+        }
+        steps = args.steps
+          .map((step) => step.trim())
+          .filter(Boolean)
+          .slice(0, 12);
+      }
+      if (!enabled) {
+        localTutoring.delete(sessionId);
+        try {
+          await callOverlay("overlay_status", "overlayStatus", {
+            sessionId,
+            tutoring: false,
+            state: "idle",
+            text: "",
+            caption: "",
+          });
+        } catch { /* tutoring still exits when the overlay is unavailable */ }
+        if (typeof onTutoringChange === "function") {
+          await onTutoringChange({ sessionId, tutoring: false, caption: "" });
+        }
+        return jsonContent({ sessionId, tutoring: false });
+      }
+      localTutoring.add(sessionId);
+      let displayed = false;
+      if (caption !== undefined || steps?.length) {
+        try {
+          await callOverlay("overlay_status", "overlayStatus", {
+            sessionId,
+            tutoring: true,
+            state: "tutoring",
+            text: caption || "Tutoring mode",
+            ...(caption !== undefined ? { caption } : {}),
+            ...(steps ? { steps } : {}),
+          });
+          displayed = true;
+        } catch { /* overlay status is optional */ }
+      }
+      if (steps?.length) {
+        try {
+          const annotation = normalizeAnnotation({
+            kind: "steps",
+            steps,
+            ...(caption ? { label: caption } : {}),
+          }, 0);
+          await callOverlay("overlay_annotate", "overlayAnnotate", {
+            sessionId,
+            annotations: [annotation],
+            replace: false,
+          });
+          displayed = true;
+        } catch { /* optional steps overlay is best effort */ }
+      }
+      if (typeof onTutoringChange === "function") {
+        await onTutoringChange({
+          sessionId,
+          tutoring: true,
+          ...(caption !== undefined ? { caption } : {}),
+        });
+      }
+      return jsonContent({
+        sessionId,
+        tutoring: true,
+        ...(caption !== undefined ? { caption } : {}),
+        ...(steps ? { steps } : {}),
+        displayed,
+      });
+    },
+
+    async desktop_stop(args) {
+      const sessionId = resolveSessionId(args, { required: false });
+      let reason = "";
+      if (args.reason !== undefined) {
+        if (typeof args.reason !== "string") throw invalid("reason must be a string");
+        reason = args.reason.trim().slice(0, 140);
+      }
+      let releasedInput = false;
+      let clearedOverlay = false;
+      if (sessionId) {
+        try {
+          if (typeof driver.releaseInput === "function") {
+            await driver.releaseInput({ sessionId, reason });
+          } else {
+            await callDriver("release_input", { sessionId, reason });
+          }
+          releasedInput = true;
+        } catch { /* stopping continues even if the input release fails */ }
+        try {
+          if (typeof driver.overlayClear === "function") {
+            await driver.overlayClear({ sessionId, reason });
+          } else {
+            await callDriver("overlay_clear", { sessionId, reason });
+          }
+          clearedOverlay = true;
+        } catch { /* stopping continues even if overlay cleanup fails */ }
+      }
+      if (typeof onStop === "function") {
+        await onStop({ sessionId: sessionId ?? null, reason });
+      }
+      return jsonContent({
+        stopped: true,
+        sessionId: sessionId ?? null,
+        reason,
+        releasedInput,
+        clearedOverlay,
+      });
     },
   };
 
@@ -704,6 +960,16 @@ export function createDesktopToolHandler({
     const fn = handlers[name];
     if (!fn) throw invalid(`Unknown desktop tool: ${String(name)}`);
     const args = asArgs(rawArgs);
+    const readOnlyClipboard = name === "desktop_clipboard" && args.action === "get";
+    if (MUTATING_DESKTOP_TOOLS.has(name) && !readOnlyClipboard) {
+      const sid = args.sessionId ?? defaultSessionId;
+      if (sessionInTutoring(sid)) {
+        throw new DesktopError(
+          DESKTOP_ERROR.CONTROL_LOCKED,
+          "Session is in tutoring mode; mutating input is blocked. Use desktop_annotate, desktop_screenshot, desktop_snapshot, or desktop_explain({ enabled: false }).",
+        );
+      }
+    }
     return fn(args);
   };
 

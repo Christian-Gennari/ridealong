@@ -14,6 +14,9 @@ use serde_json::{json, Map, Value};
 
 use crate::atspi;
 use crate::evdev;
+use crate::overlay::mask::{normalize_color, OverlayCursor, DEFAULT_COLOR};
+use crate::overlay::wayland::wayland_layer_shell_supported;
+use crate::overlay::{parse_annotation_value, OverlayManager};
 use crate::panic::{HumanReleaseCallback, PanicController};
 use crate::session::{DriverError, HeldRelease, Rect, SessionManager, SnapshotRef};
 use crate::wayland;
@@ -137,6 +140,7 @@ struct Shared {
     compositor: String,
     sessions: Arc<Mutex<SessionManager>>,
     x11: Mutex<X11Backend>,
+    overlay: Mutex<OverlayManager>,
     panic: Arc<PanicController>,
     input_monitor: Mutex<Value>,
     shutting_down: AtomicBool,
@@ -152,6 +156,13 @@ fn lock_sessions(shared: &Shared) -> MutexGuard<'_, SessionManager> {
 fn lock_x11(shared: &Shared) -> MutexGuard<'_, X11Backend> {
     shared
         .x11
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_overlay(shared: &Shared) -> MutexGuard<'_, OverlayManager> {
+    shared
+        .overlay
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -199,15 +210,17 @@ impl Shared {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
+        let now = Instant::now();
         let releases = {
             let mut sessions = lock_sessions(self);
-            sessions.drain_expired(Instant::now())
+            sessions.drain_expired(now)
         };
-        if releases.is_empty() {
-            return;
+        if !releases.is_empty() {
+            let mut x11 = lock_x11(self);
+            let _ = perform_releases(&mut x11, &releases);
         }
-        let mut x11 = lock_x11(self);
-        let _ = perform_releases(&mut x11, &releases);
+        let mut overlay = lock_overlay(self);
+        let _ = overlay.prune_expired(now);
     }
 
     fn release_all_held(&self) -> (Vec<String>, Vec<String>) {
@@ -325,6 +338,7 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         compositor,
         sessions: Arc::new(Mutex::new(SessionManager::new())),
         x11: Mutex::new(x11),
+        overlay: Mutex::new(OverlayManager::new(&options.display, &backend)),
         panic: Arc::new(PanicController::new()),
         input_monitor: Mutex::new(json!({
             "enabled": false,
@@ -470,6 +484,10 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
     shared.shutting_down.store(true, Ordering::SeqCst);
     drop(evdev_handle);
     drop(raw_input_handle);
+    {
+        let mut overlay = lock_overlay(&shared);
+        overlay.destroy_all();
+    }
     let _ = shared.release_all_held();
     drop(listener);
     Ok(0)
@@ -673,6 +691,11 @@ fn dispatch_method(shared: &Shared, method: &str, params: &Map<String, Value>) -
         "human_status" => method_human_status(shared),
         "clear_human_active" => method_clear_human_active(shared, params),
         "events_poll" => method_events_poll(shared, params),
+        "overlay_annotate" => method_overlay_annotate(shared, params),
+        "overlay_clear" => method_overlay_clear(shared, params),
+        "overlay_cursor" => method_overlay_cursor(shared, params),
+        "overlay_status" => method_overlay_status(shared, params),
+        "overlay_bar" => method_overlay_bar(shared, params),
         other => {
             return Err(RpcError::MethodNotFound(format!(
                 "unknown method '{other}'"
@@ -888,6 +911,19 @@ fn opt_bool(
     }
 }
 
+fn opt_bool_value(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<bool>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be a boolean"
+        ))),
+    }
+}
+
 fn req_f64(params: &Map<String, Value>, name: &str) -> Result<f64, DriverError> {
     let Some(value) = params.get(name) else {
         return Err(invalid_args(format!(
@@ -959,10 +995,15 @@ fn opt_i32_array(
 }
 
 fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
-    let (width, height, xtest, xshm) = {
+    let (width, height, xtest, xshm, xshape) = {
         let mut x11 = lock_x11(shared);
         let (width, height) = x11.screen_size()?;
-        (width, height, x11.has_xtest(), x11.has_xshm())
+        (width, height, x11.has_xtest(), x11.has_xshm(), x11.has_shape())
+    };
+    let overlay_available = if shared.backend == "x11" {
+        xshape
+    } else {
+        wayland_layer_shell_supported(&shared.compositor)
     };
     let atspi_available = atspi::is_available();
     let status = shared.panic.snapshot();
@@ -974,7 +1015,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "atspi": atspi_available,
         "xtest": xtest,
         "xshm": xshm,
-        "overlay": false,
+        "overlay": overlay_available,
         "hostMode": shared.host_mode,
         "humanActive": status.get("humanActive").cloned().unwrap_or(Value::Bool(false)),
         "panicActive": status.get("panicActive").cloned().unwrap_or(Value::Bool(false)),
@@ -988,6 +1029,7 @@ fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Val
     let _session_id = opt_string(params, "sessionId")?;
     let window_id = opt_window_id(params, "windowId")?;
     let region = parse_region(params)?;
+    let include_overlay = opt_bool(params, "includeOverlay", false)?;
     if let Some(format) = opt_string(params, "format")? {
         if !format.eq_ignore_ascii_case("png") {
             return Err(DriverError::UnsupportedCapability(format!(
@@ -995,9 +1037,19 @@ fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Val
             )));
         }
     }
-    let (width, height, png) = {
+    let (width, height, png) = if include_overlay {
         let mut x11 = lock_x11(shared);
         x11.screenshot_png(window_id, region)?
+    } else {
+        let mut overlay = lock_overlay(shared);
+        let guard = overlay.begin_capture();
+        let capture_result = {
+            let mut x11 = lock_x11(shared);
+            x11.screenshot_png(window_id, region)
+        };
+        guard.release();
+        drop(overlay);
+        capture_result?
     };
     let data = base64::engine::general_purpose::STANDARD.encode(&png);
     Ok(json!({
@@ -1013,11 +1065,28 @@ fn method_windows(shared: &Shared, params: &Map<String, Value>) -> Result<Value,
     if let Some(session) = opt_string(params, "sessionId")? {
         let _ = session;
     }
+    let overlay_window_ids = {
+        let overlay = lock_overlay(shared);
+        overlay.window_ids()
+    };
     let list = {
         let mut x11 = lock_x11(shared);
         x11.list_windows()?
     };
-    serde_json::to_value(list).map_err(|error| DriverError::Internal(error.to_string()))
+    let mut value = serde_json::to_value(list)
+        .map_err(|error| DriverError::Internal(error.to_string()))?;
+    if !overlay_window_ids.is_empty() {
+        if let Some(windows) = value.get_mut("windows").and_then(Value::as_array_mut) {
+            windows.retain(|entry| {
+                entry
+                    .get("id")
+                    .and_then(parse_window_id_value)
+                    .map(|id| !overlay_window_ids.contains(&id))
+                    .unwrap_or(true)
+            });
+        }
+    }
+    Ok(value)
 }
 
 fn method_focus_window(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
@@ -1097,12 +1166,21 @@ fn method_snapshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value
     let captured_wall = SystemTime::now();
     let now = Instant::now();
 
-    let (windows_list, screen_width, screen_height) = {
+    let overlay_window_ids = {
+        let overlay = lock_overlay(shared);
+        overlay.window_ids()
+    };
+    let (mut windows_list, screen_width, screen_height) = {
         let mut x11 = lock_x11(shared);
         let windows_list = x11.list_windows()?;
         let (screen_width, screen_height) = x11.screen_size()?;
         (windows_list, screen_width, screen_height)
     };
+    if !overlay_window_ids.is_empty() {
+        windows_list
+            .windows
+            .retain(|window| !overlay_window_ids.contains(&window.id));
+    }
 
     let windows: Vec<WindowInfo> = if let Some(filter) = window_id_filter {
         let filtered: Vec<WindowInfo> = windows_list
@@ -1910,6 +1988,10 @@ fn method_lease_revoke(shared: &Shared, params: &Map<String, Value>) -> Result<V
         let mut x11 = lock_x11(shared);
         perform_releases(&mut x11, &releases)
     };
+    {
+        let mut overlay = lock_overlay(shared);
+        overlay.destroy_all();
+    }
     Ok(json!({
         "ok": true,
         "releasedKeys": released_keys,
@@ -1940,6 +2022,10 @@ fn method_panic(shared: &Shared, params: &Map<String, Value>) -> Result<Value, D
         shared.panic.trigger_panic(reason, &mut sessions)
     };
     let (released_keys, released_buttons) = shared.release_releases(&releases);
+    {
+        let mut overlay = lock_overlay(shared);
+        overlay.destroy_all();
+    }
     Ok(json!({
         "ok": true,
         "releasedKeys": released_keys,
@@ -1984,11 +2070,203 @@ fn method_events_poll(shared: &Shared, params: &Map<String, Value>) -> Result<Va
     }))
 }
 
+fn method_overlay_annotate(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let Some(raw_annotations) = params.get("annotations") else {
+        return Err(invalid_args(
+            "missing required array parameter 'annotations'",
+        ));
+    };
+    let Some(items) = raw_annotations.as_array() else {
+        return Err(invalid_args("parameter 'annotations' must be an array"));
+    };
+    let mut annotations = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        annotations.push(parse_annotation_value(item, index)?);
+    }
+    let replace = opt_bool(params, "replace", false)?;
+    let now = Instant::now();
+    let result = {
+        let mut sessions = lock_sessions(shared);
+        let mut overlay = lock_overlay(shared);
+        let mut resolver = |ref_id: &str| -> Result<Rect, DriverError> {
+            sessions
+                .resolve_ref_entry(&session_id, ref_id, now)
+                .map(|entry| entry.bounds)
+        };
+        overlay.annotate(&session_id, annotations, &mut resolver, replace, now)?
+    };
+    Ok(json!({
+        "ok": true,
+        "generation": result.generation,
+        "count": result.count,
+        "windowId": result.window_id,
+        "active": result.active
+    }))
+}
+
+fn method_overlay_clear(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = opt_string(params, "sessionId")?.filter(|value| !value.is_empty());
+    let (generation, active, window_id) = {
+        let mut overlay = lock_overlay(shared);
+        overlay.clear(session_id.as_deref())?;
+        (overlay.generation(), overlay.active(), overlay.window_id())
+    };
+    Ok(json!({
+        "ok": true,
+        "active": active,
+        "generation": generation,
+        "windowId": window_id
+    }))
+}
+
+fn method_overlay_cursor(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let x = req_i32(params, "x")?;
+    let y = req_i32(params, "y")?;
+    let visible = opt_bool(params, "visible", true)?;
+    let color = match opt_string(params, "color")? {
+        Some(color) => normalize_color(&color),
+        None => DEFAULT_COLOR.to_string(),
+    };
+    let label = opt_string(params, "label")?;
+    let cursor = OverlayCursor {
+        x,
+        y,
+        visible,
+        color,
+        label,
+    };
+    let cursor_value = serde_json::to_value(&cursor)
+        .map_err(|error| DriverError::Internal(error.to_string()))?;
+    let (generation, active, window_id) = {
+        let mut overlay = lock_overlay(shared);
+        overlay.set_cursor(&session_id, cursor)?;
+        (overlay.generation(), overlay.active(), overlay.window_id())
+    };
+    Ok(json!({
+        "ok": true,
+        "generation": generation,
+        "active": active,
+        "windowId": window_id,
+        "cursor": cursor_value
+    }))
+}
+
+fn method_overlay_status(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = opt_string(params, "sessionId")?.filter(|value| !value.is_empty());
+    let raw_text = opt_string(params, "text")?;
+    let caption = opt_string(params, "caption")?;
+    let text = match raw_text {
+        Some(value) => Some(value),
+        None => caption,
+    };
+    let mode = opt_string(params, "mode")?;
+    let state_hint = opt_string(params, "state")?;
+    let tutoring = opt_bool_value(params, "tutoring")?;
+    let mode = mode.or(state_hint).or_else(|| {
+        tutoring.map(|enabled| {
+            if enabled {
+                "tutoring".to_string()
+            } else {
+                "normal".to_string()
+            }
+        })
+    });
+    let visible = opt_bool_value(params, "visible")?;
+    let has_update =
+        text.is_some() || mode.is_some() || visible.is_some() || tutoring.is_some();
+    let (generation, active, window_id, status) = {
+        let mut overlay = lock_overlay(shared);
+        if has_update {
+            overlay.update_status(session_id.as_deref(), text, mode, visible)?;
+        }
+        let status = overlay.status().clone();
+        (
+            overlay.generation(),
+            overlay.active(),
+            overlay.window_id(),
+            status,
+        )
+    };
+    let status_value = serde_json::to_value(&status)
+        .map_err(|error| DriverError::Internal(error.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "generation": generation,
+        "active": active,
+        "windowId": window_id,
+        "status": status_value,
+        "visible": status.visible,
+        "text": status.text,
+        "mode": status.mode
+    }))
+}
+
+fn method_overlay_bar(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let visible = opt_bool_value(params, "visible")?;
+    let mode = opt_string(params, "mode")?;
+    let label = opt_string(params, "label")?;
+    let position = opt_string(params, "position")?;
+    let has_update = visible.is_some() || mode.is_some() || label.is_some() || position.is_some();
+    let (generation, active, window_id, bar) = {
+        let mut overlay = lock_overlay(shared);
+        if has_update {
+            overlay.update_bar(visible, mode, label, position)?;
+        }
+        let bar = overlay.bar().clone();
+        (
+            overlay.generation(),
+            overlay.active(),
+            overlay.window_id(),
+            bar,
+        )
+    };
+    let bar_value = serde_json::to_value(&bar)
+        .map_err(|error| DriverError::Internal(error.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "generation": generation,
+        "active": active,
+        "windowId": window_id,
+        "bar": bar_value,
+        "visible": bar.visible,
+        "mode": bar.mode,
+        "label": bar.label,
+        "position": bar.position
+    }))
+}
+
 fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
     let pids = opt_i32_array(params, "pids")?.unwrap_or_default();
     let pgids = opt_i32_array(params, "pgids")?.unwrap_or_default();
     let window_ids = opt_window_id_array(params, "windowIds")?.unwrap_or_default();
+
+    let overlay_active = {
+        let mut overlay = lock_overlay(shared);
+        overlay.cleanup_session(&session_id)?;
+        overlay.active()
+    };
+    let overlay_window_ids = {
+        let overlay = lock_overlay(shared);
+        overlay.window_ids()
+    };
 
     let releases = {
         let mut sessions = lock_sessions(shared);
@@ -2006,7 +2284,10 @@ fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Resul
 
     let matched = {
         let mut x11 = lock_x11(shared);
-        let matched = x11.windows_for_session(&pids, &pgids, &window_ids)?;
+        let mut matched = x11.windows_for_session(&pids, &pgids, &window_ids)?;
+        if !overlay_window_ids.is_empty() {
+            matched.retain(|id| !overlay_window_ids.contains(id));
+        }
         for &window_id in &matched {
             let _ = x11.send_delete_window(window_id);
         }
@@ -2038,7 +2319,8 @@ fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Resul
         "closedWindows": closed,
         "remainingWindows": remaining,
         "releasedKeys": released_keys,
-        "releasedButtons": released_buttons
+        "releasedButtons": released_buttons,
+        "overlayActive": overlay_active
     }))
 }
 
