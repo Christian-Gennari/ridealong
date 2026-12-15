@@ -108,6 +108,13 @@ lines.on("line", async (line) => {
   if (msg.method === "initialize") {
     return process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } } }) + "\n");
   }
+  if (msg.method === "tools/list") {
+    return process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools: [{ name: "browser_snapshot", inputSchema: { type: "object" } }] },
+    }) + "\n");
+  }
   if (msg.method !== "tools/call") return;
   const { name, arguments: args = {} } = msg.params;
   console.error(JSON.stringify({ call: name, action: args.action, slowly: args.slowly, paths: args.paths, filename: args.filename }));

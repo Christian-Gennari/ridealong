@@ -1,0 +1,896 @@
+// Desktop protocol, client, session adapter and MCP tool tests.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_DESKTOP_SOCK,
+  DESKTOP_ERROR,
+  DESKTOP_METHODS,
+  MUTATING_DESKTOP_TOOLS,
+  DesktopError,
+  makeRpcRequest,
+  normalizeKeyName,
+  validateCoords,
+} from "../../shared/desktop-protocol.mjs";
+import { createLedgerStore } from "../../shared/ledger.mjs";
+import {
+  isPidAlive,
+  isProcessGroupAlive,
+  sleep,
+} from "../../shared/session-runtime.mjs";
+import { createDesktopClient } from "../client.mjs";
+import { createDesktopSessionAdapter } from "../session-adapter.mjs";
+import {
+  DESKTOP_TOOLS,
+  createDesktopToolHandler,
+  isDesktopTool,
+} from "../tools.mjs";
+
+const PNG_1X1_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nWQAAAAASUVORK5CYII=";
+
+const tempDir = (t, prefix = "ridealong-desktop-test-") => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+const waitFor = async (predicate, timeoutMs = 3000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await sleep(20);
+  }
+  return await predicate();
+};
+
+const parseToolJson = (response) => {
+  assert.ok(response && Array.isArray(response.content), "tool response has content array");
+  const text = response.content.find((item) => item.type === "text")?.text;
+  assert.ok(typeof text === "string", "tool response has text content");
+  return JSON.parse(text);
+};
+
+const createDefaultHandler = () => {
+  const state = { clipboard: "original clipboard" };
+  const handler = async (req, sock) => {
+    const params = req.params || {};
+    if (params.hang === true) return undefined;
+    if (params.dropConnection === true) {
+      sock.destroy();
+      return undefined;
+    }
+    if (params.sessionId === "locked" && ["click", "move", "drag", "scroll", "type_text", "key"].includes(req.method)) {
+      return { __rpcError: { code: -32000, message: "human has control", data: { code: "control_locked" } } };
+    }
+    if (params.windowId === "stale") {
+      return { __rpcError: { code: -32000, message: "re-snapshot required", data: { code: "stale_ref", generation: 2 } } };
+    }
+    if (params.sessionId === "invalid") {
+      return { __rpcError: { code: "invalid_args", message: "bad argument" } };
+    }
+    if (params.sessionId === "unsupported") {
+      return { __rpcError: { code: -32000, message: "no accessibility tree", data: { code: "unsupported_capability" } } };
+    }
+    switch (req.method) {
+      case "capabilities":
+        return { backend: "x11", capture: true, input: true, windows: true, atspi: true, overlay: false };
+      case "screenshot":
+        return { data: PNG_1X1_BASE64, width: 640, height: 480, mimeType: "image/png" };
+      case "snapshot":
+        return {
+          generation: 1,
+          ttlMs: 5000,
+          focusedWindowId: "0x1",
+          windows: [{ id: "0x1", title: "Terminal", pid: 1234 }],
+          elements: [{ ref: "el-1", role: "push button", name: "OK", bounds: { x: 10, y: 20, width: 80, height: 30 } }],
+        };
+      case "click":
+        return {
+          ok: true,
+          x: params.x,
+          y: params.y,
+          ref: params.ref,
+          button: params.button,
+          clickCount: params.clickCount,
+          leaseToken: params.leaseToken,
+        };
+      case "move":
+        return { ok: true, x: params.x, y: params.y, durationMs: params.durationMs, leaseToken: params.leaseToken };
+      case "drag":
+        return {
+          ok: true,
+          fromX: params.fromX,
+          fromY: params.fromY,
+          toX: params.toX,
+          toY: params.toY,
+          leaseToken: params.leaseToken,
+        };
+      case "scroll":
+        return { ok: true, deltaX: params.deltaX, deltaY: params.deltaY, leaseToken: params.leaseToken };
+      case "type_text":
+        return { ok: true, method: params.method || "keyboard", text: params.text, leaseToken: params.leaseToken };
+      case "key":
+        return { ok: true, key: params.key, durationMs: params.durationMs, leaseToken: params.leaseToken };
+      case "windows":
+        return { windows: [{ id: "0x1", title: "Terminal", active: true }, { id: "0x2", title: "Files", active: false }] };
+      case "focus_window":
+        return { ok: true, focused: params.windowId, leaseToken: params.leaseToken };
+      case "close_window":
+        return { ok: true, closed: params.windowId, leaseToken: params.leaseToken };
+      case "clipboard_get":
+        return { text: state.clipboard };
+      case "clipboard_set":
+        state.clipboard = params.text;
+        return { ok: true, text: params.text };
+      case "clipboard_restore":
+        if (params.expectedCurrent === state.clipboard) {
+          state.clipboard = params.restoreText;
+          return { restored: true };
+        }
+        return { restored: false };
+      case "release_input":
+        return { ok: true, released: true };
+      case "session_cleanup":
+        return { ok: true, closedWindows: params.windowIds || [] };
+      case "lease_set":
+      case "lease_revoke":
+        return { ok: true };
+      default:
+        return { __rpcError: { code: -32601, message: `unknown method ${req.method}` } };
+    }
+  };
+  return { handler, state };
+};
+
+async function startFakeDriver(t, handler) {
+  const dir = tempDir(t);
+  const socketPath = path.join(dir, "desktop.sock");
+  const calls = [];
+  const sockets = new Set();
+  let connections = 0;
+  const server = net.createServer((sock) => {
+    connections++;
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    sock.on("error", () => {});
+    let buffer = "";
+    sock.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      let index;
+      while ((index = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (!line.trim()) continue;
+        let req;
+        try {
+          req = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        calls.push({ method: req.method, params: req.params, id: req.id });
+        Promise.resolve()
+          .then(() => handler(req, sock))
+          .then((result) => {
+            if (result === undefined || sock.destroyed) return;
+            if (result && result.__rpcError) {
+              sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: result.__rpcError })}\n`);
+            } else {
+              sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+            }
+          })
+          .catch((err) => {
+            if (sock.destroyed) return;
+            sock.write(`${JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: -32000, message: err?.message || String(err), data: { code: err?.code } },
+            })}\n`);
+          });
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  t.after(async () => {
+    for (const sock of sockets) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    socketPath,
+    calls,
+    state: null,
+    get connections() { return connections; },
+    findCalls(method) {
+      return calls.filter((call) => call.method === method);
+    },
+  };
+}
+
+async function startFakeInitSock(t) {
+  const dir = tempDir(t);
+  const sockPath = path.join(dir, "init.sock");
+  const ops = [];
+  const sockets = new Set();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    sock.on("error", () => {});
+    let buffer = "";
+    sock.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      let index;
+      while ((index = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (!line.trim()) continue;
+        try {
+          ops.push(JSON.parse(line));
+          sock.write(`${JSON.stringify({ ok: true })}\n`);
+        } catch { /* ignore malformed test input */ }
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, resolve);
+  });
+  t.after(async () => {
+    for (const sock of sockets) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { sockPath, ops };
+}
+
+const makeSessionRecord = (id, extra = {}) => ({
+  v: 1,
+  id,
+  label: `session ${id}`,
+  mode: "auto",
+  status: "active",
+  createdAt: 1000,
+  updatedAt: 1000,
+  closingAt: null,
+  tabs: [],
+  pids: [],
+  pgids: [],
+  windows: [],
+  inputState: { keys: [], buttons: [], drag: null },
+  overlays: [],
+  scratchDirs: [],
+  clipboard: null,
+  portals: [],
+  turns: [],
+  closeAttempts: 0,
+  incidents: [],
+  ...extra,
+});
+
+test("desktop protocol contract helpers validate coordinates, keys and errors", () => {
+  assert.equal(
+    DEFAULT_DESKTOP_SOCK,
+    process.env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock",
+  );
+  assert.equal(DESKTOP_ERROR.CONTROL_LOCKED, "control_locked");
+  assert.equal(DESKTOP_ERROR.STALE_REF, "stale_ref");
+  assert.equal(DESKTOP_ERROR.UNSUPPORTED, "unsupported_capability");
+  assert.equal(DESKTOP_ERROR.DRIVER_UNAVAILABLE, "driver_unavailable");
+  assert.equal(DESKTOP_ERROR.INVALID_ARGS, "invalid_args");
+  assert.equal(DESKTOP_ERROR.LAUNCH_DENIED, "launch_denied");
+  assert.ok(Object.isFrozen(DESKTOP_ERROR));
+
+  for (const name of [
+    "desktop_click", "desktop_double_click", "desktop_right_click", "desktop_move",
+    "desktop_drag", "desktop_scroll", "desktop_type", "desktop_key", "desktop_focus",
+    "desktop_close_window", "desktop_launch", "desktop_clipboard",
+  ]) {
+    assert.ok(MUTATING_DESKTOP_TOOLS.has(name), `${name} is mutating`);
+  }
+  assert.ok(!MUTATING_DESKTOP_TOOLS.has("desktop_screenshot"));
+
+  for (const method of [
+    "capabilities", "screenshot", "windows", "focus_window", "close_window", "snapshot",
+    "click", "move", "drag", "scroll", "type_text", "key", "clipboard_get", "clipboard_set",
+    "clipboard_restore", "release_input", "lease_set", "lease_revoke", "session_cleanup",
+  ]) {
+    assert.ok(DESKTOP_METHODS.includes(method), `${method} in DESKTOP_METHODS`);
+  }
+  assert.deepEqual(makeRpcRequest(7, "capabilities", { sessionId: "s" }), {
+    jsonrpc: "2.0",
+    id: 7,
+    method: "capabilities",
+    params: { sessionId: "s" },
+  });
+  assert.deepEqual(makeRpcRequest("a", "windows"), { jsonrpc: "2.0", id: "a", method: "windows" });
+
+  const err = new DesktopError(DESKTOP_ERROR.STALE_REF, "re-snapshot", { generation: 2 });
+  assert.ok(err instanceof Error);
+  assert.equal(err.name, "DesktopError");
+  assert.equal(err.code, "stale_ref");
+  assert.deepEqual(err.details, { generation: 2 });
+  const alt = new DesktopError("message", { code: DESKTOP_ERROR.CONTROL_LOCKED, details: { who: "human" } });
+  assert.equal(alt.message, "message");
+  assert.equal(alt.code, "control_locked");
+  assert.deepEqual(alt.details, { who: "human" });
+
+  assert.deepEqual(validateCoords(10.4, 20.6), { x: 10, y: 21 });
+  assert.deepEqual(validateCoords({ x: 0, y: 0 }), { x: 0, y: 0 });
+  assert.throws(() => validateCoords(-1, 2), (e) => e.code === DESKTOP_ERROR.INVALID_ARGS);
+  assert.throws(() => validateCoords(Number.NaN, 2), (e) => e.code === DESKTOP_ERROR.INVALID_ARGS);
+  assert.throws(() => validateCoords("3", 4), (e) => e.code === DESKTOP_ERROR.INVALID_ARGS);
+
+  assert.equal(normalizeKeyName("Enter"), "enter");
+  assert.equal(normalizeKeyName("esc"), "escape");
+  assert.equal(normalizeKeyName("Ctrl+Shift+T"), "ctrl+shift+t");
+  assert.equal(normalizeKeyName("shift+ctrl+ArrowUp"), "ctrl+shift+up");
+  assert.equal(normalizeKeyName("F5"), "f5");
+  assert.equal(normalizeKeyName("space"), "space");
+  assert.equal(normalizeKeyName(["Alt", "F4"]), "alt+f4");
+  assert.equal(normalizeKeyName("plus"), "plus");
+  for (const bad of ["", "bogus", "ctrl+", "ctrl+a+b", "ctrl+ctrl+a", "ctrl+shift", "+"]) {
+    assert.throws(() => normalizeKeyName(bad), (e) => e.code === DESKTOP_ERROR.INVALID_ARGS, bad);
+  }
+});
+
+test("desktop client reconnects, rejects in-flight calls and times out cleanly", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+
+  // Unavailable socket.
+  const missingDir = tempDir(t);
+  const missing = createDesktopClient({ socketPath: path.join(missingDir, "missing.sock"), timeoutMs: 150 });
+  t.after(() => missing.close());
+  assert.equal(await missing.isAvailable(), false);
+  await assert.rejects(
+    missing.capabilities(),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.DRIVER_UNAVAILABLE,
+  );
+
+  const client = createDesktopClient({ socketPath: fake.socketPath, timeoutMs: 150 });
+  t.after(() => client.close());
+  assert.equal(await client.isAvailable(), true);
+
+  const expectedClientMethods = [
+    "capabilities", "screenshot", "windows", "focusWindow", "closeWindow", "snapshot",
+    "click", "move", "drag", "scroll", "typeText", "key", "clipboardGet", "clipboardSet",
+    "clipboardRestore", "releaseInput", "leaseSet", "leaseRevoke", "sessionCleanup",
+  ];
+  for (const name of expectedClientMethods) {
+    assert.equal(typeof client[name], "function", `${name} convenience method exists`);
+  }
+
+  assert.deepEqual(await client.capabilities(), {
+    backend: "x11", capture: true, input: true, windows: true, atspi: true, overlay: false,
+  });
+
+  // Server closes while a call is in flight: reject with driver_unavailable.
+  await assert.rejects(
+    client.windows({ dropConnection: true }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.DRIVER_UNAVAILABLE,
+  );
+
+  // The next call transparently opens a new connection.
+  const before = fake.connections;
+  const windows = await client.windows();
+  assert.equal(windows.windows.length, 2);
+  assert.ok(fake.connections >= before);
+  assert.ok(fake.connections >= 2, "client reconnected after the drop");
+
+  // Timeout rejects with driver_unavailable and keeps the client usable.
+  await assert.rejects(
+    client.snapshot({ hang: true }),
+    (err) => err instanceof DesktopError &&
+      err.code === DESKTOP_ERROR.DRIVER_UNAVAILABLE &&
+      err.details.timeout === true,
+  );
+  assert.equal((await client.capabilities()).backend, "x11");
+
+  // Top-level JSON-RPC error.code strings map too.
+  await assert.rejects(
+    client.capabilities({ sessionId: "invalid" }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+
+  client.close();
+  assert.equal(await client.isAvailable(), true, "a closed client reconnects on the next check");
+});
+
+test("desktop tools expose capabilities, screenshot, snapshot and window lists", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const recordedClipboard = [];
+  const adapter = {
+    launchApp: async () => {
+      throw new Error("not used");
+    },
+    recordClipboardWrite: (sid, info) => {
+      recordedClipboard.push({ sid, info });
+      return info;
+    },
+  };
+  const handle = createDesktopToolHandler({ driver: client, adapter, getLeaseToken: () => "lease-abc" });
+
+  assert.ok(isDesktopTool("desktop_click"));
+  assert.ok(!isDesktopTool("browser_click"));
+  assert.equal(DESKTOP_TOOLS.length, 18);
+  assert.deepEqual(
+    DESKTOP_TOOLS.map((tool) => tool.name).sort(),
+    [
+      "desktop_capabilities", "desktop_snapshot", "desktop_screenshot", "desktop_click",
+      "desktop_double_click", "desktop_right_click", "desktop_move", "desktop_drag",
+      "desktop_scroll", "desktop_type", "desktop_key", "desktop_windows", "desktop_focus",
+      "desktop_close_window", "desktop_launch", "desktop_clipboard", "desktop_wait",
+      "desktop_handover",
+    ].sort(),
+  );
+
+  const caps = parseToolJson(await handle("desktop_capabilities", {}));
+  assert.equal(caps.backend, "x11");
+  assert.equal(caps.atspi, true);
+
+  const shot = await handle("desktop_screenshot", { sessionId: "sess-1", windowId: "0x1" });
+  assert.equal(shot.content[0].type, "image");
+  assert.equal(shot.content[0].data, PNG_1X1_BASE64);
+  assert.equal(shot.content[0].mimeType, "image/png");
+  const dimensions = shot.content.find((item) => item.type === "text")?.text || "";
+  assert.match(dimensions, /640x480 pixels/);
+  assert.match(dimensions, /window 0x1/);
+  assert.equal(fake.findCalls("screenshot")[0].params.windowId, "0x1");
+
+  const snapshot = parseToolJson(await handle("desktop_snapshot", { sessionId: "sess-1", maxDepth: 4 }));
+  assert.equal(snapshot.focusedWindowId, "0x1");
+  assert.equal(snapshot.elements[0].ref, "el-1");
+  assert.equal(fake.findCalls("snapshot")[0].params.maxDepth, 4);
+
+  const windows = parseToolJson(await handle("desktop_windows", { sessionId: "sess-1" }));
+  assert.equal(windows.windows.length, 2);
+  assert.equal(windows.windows[0].title, "Terminal");
+});
+
+test("desktop input tools route coordinates, buttons, keys, lease tokens and clipboard writes", async (t) => {
+  const { handler, state } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const recordedClipboard = [];
+  const adapter = {
+    launchApp: async () => {
+      throw new Error("not used");
+    },
+    recordClipboardWrite: (sid, info) => {
+      recordedClipboard.push({ sid, info });
+      return info;
+    },
+  };
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter,
+    onHandover: async ({ reason }) => ({ ok: true, reason, waited: true }),
+    getLeaseToken: async () => "lease-xyz",
+  });
+
+  const click = parseToolJson(await handle("desktop_click", { sessionId: "sess-1", x: 12.4, y: 30.6 }));
+  assert.equal(click.x, 12);
+  assert.equal(click.y, 31);
+  assert.equal(click.button, "left");
+  assert.equal(click.clickCount, 1);
+  assert.equal(click.leaseToken, "lease-xyz");
+
+  const refClick = parseToolJson(await handle("desktop_click", { sessionId: "sess-1", ref: "el-1" }));
+  assert.equal(refClick.ref, "el-1");
+
+  const doubleClick = parseToolJson(await handle("desktop_double_click", { sessionId: "sess-1", x: 5, y: 6 }));
+  assert.equal(doubleClick.clickCount, 2);
+
+  const rightClick = parseToolJson(await handle("desktop_right_click", { sessionId: "sess-1", x: 5, y: 6 }));
+  assert.equal(rightClick.button, "right");
+
+  const move = parseToolJson(await handle("desktop_move", { sessionId: "sess-1", x: 100, y: 200, durationMs: 50 }));
+  assert.equal(move.x, 100);
+  assert.equal(move.y, 200);
+  assert.equal(move.durationMs, 50);
+
+  const drag = parseToolJson(await handle("desktop_drag", {
+    sessionId: "sess-1",
+    from: { x: 1, y: 2 },
+    to: { x: 30, y: 40 },
+    durationMs: 300,
+  }));
+  assert.equal(drag.fromX, 1);
+  assert.equal(drag.fromY, 2);
+  assert.equal(drag.toX, 30);
+  assert.equal(drag.toY, 40);
+  assert.equal(drag.leaseToken, "lease-xyz");
+
+  const flatDrag = parseToolJson(await handle("desktop_drag", {
+    sessionId: "sess-1",
+    fromX: 3,
+    fromY: 4,
+    toX: 5,
+    toY: 6,
+  }));
+  assert.equal(flatDrag.fromX, 3);
+  assert.deepEqual(fake.findCalls("drag")[1].params.durationMs, undefined);
+
+  const scroll = parseToolJson(await handle("desktop_scroll", {
+    sessionId: "sess-1",
+    x: 50,
+    y: 60,
+    deltaX: -10,
+    deltaY: 120,
+  }));
+  assert.equal(scroll.deltaX, -10);
+  assert.equal(scroll.deltaY, 120);
+  assert.equal(fake.findCalls("scroll")[0].params.x, 50);
+  assert.equal(fake.findCalls("scroll")[0].params.y, 60);
+
+  const typed = parseToolJson(await handle("desktop_type", { sessionId: "sess-1", text: "hello" }));
+  assert.equal(typed.text, "hello");
+  assert.equal(typed.method, "keyboard");
+  assert.equal(recordedClipboard.length, 0);
+
+  const clipboardType = parseToolJson(await handle("desktop_type", {
+    sessionId: "sess-1",
+    text: "tÿped via clipboard",
+    method: "clipboard",
+  }));
+  assert.equal(clipboardType.method, "clipboard");
+  assert.equal(recordedClipboard.length, 1);
+  assert.deepEqual(recordedClipboard[0], {
+    sid: "sess-1",
+    info: { previousText: "original clipboard", writtenText: "tÿped via clipboard" },
+  });
+
+  const key = parseToolJson(await handle("desktop_key", { sessionId: "sess-1", key: "Ctrl+Shift+T", durationMs: 25 }));
+  assert.equal(key.key, "ctrl+shift+t");
+  assert.equal(key.durationMs, 25);
+  assert.equal(fake.findCalls("key")[0].params.leaseToken, "lease-xyz");
+
+  const focus = parseToolJson(await handle("desktop_focus", { sessionId: "sess-1", windowId: "0x2" }));
+  assert.equal(focus.focused, "0x2");
+  assert.equal(fake.findCalls("focus_window")[0].params.leaseToken, "lease-xyz");
+
+  const close = parseToolJson(await handle("desktop_close_window", { sessionId: "sess-1", windowId: 42 }));
+  assert.equal(close.closed, 42);
+  assert.equal(fake.findCalls("close_window")[0].params.windowId, 42);
+
+  // Clipboard get/set records the previous clipboard text before replacing it.
+  const got = parseToolJson(await handle("desktop_clipboard", { sessionId: "sess-1", action: "get" }));
+  assert.equal(got.text, "original clipboard");
+
+  await handle("desktop_clipboard", { sessionId: "sess-1", action: "set", text: "agent note" });
+  assert.equal(state.clipboard, "agent note");
+  assert.equal(recordedClipboard.length, 2);
+  assert.deepEqual(recordedClipboard[1], {
+    sid: "sess-1",
+    info: { previousText: "original clipboard", writtenText: "agent note" },
+  });
+
+  const waitedZero = parseToolJson(await handle("desktop_wait", { ms: -25 }));
+  assert.equal(waitedZero.waitedMs, 0);
+  const start = Date.now();
+  const waited = parseToolJson(await handle("desktop_wait", { ms: 15 }));
+  assert.equal(waited.waitedMs, 15);
+  assert.ok(Date.now() - start >= 10);
+
+  const handover = parseToolJson(await handle("desktop_handover", { reason: "Enter the 2FA code" }));
+  assert.deepEqual(handover, { ok: true, reason: "Enter the 2FA code", waited: true });
+});
+
+test("desktop tool errors propagate control_locked, stale_ref and unsupported_capability", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const handle = createDesktopToolHandler({ driver: client, adapter: {}, getLeaseToken: () => "lease" });
+
+  await assert.rejects(
+    handle("desktop_click", { sessionId: "locked", x: 1, y: 2 }),
+    (err) => err instanceof DesktopError &&
+      err.code === DESKTOP_ERROR.CONTROL_LOCKED &&
+      /human has control/.test(err.message),
+  );
+  await assert.rejects(
+    handle("desktop_snapshot", { sessionId: "sess-1", windowId: "stale" }),
+    (err) => err instanceof DesktopError &&
+      err.code === DESKTOP_ERROR.STALE_REF &&
+      err.details.data.generation === 2,
+  );
+  await assert.rejects(
+    handle("desktop_snapshot", { sessionId: "unsupported" }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.UNSUPPORTED,
+  );
+
+  // Local validation fails before any driver call.
+  const before = fake.calls.length;
+  await assert.rejects(
+    handle("desktop_click", { sessionId: "sess-1", x: -4, y: 2 }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+  await assert.rejects(
+    handle("desktop_key", { sessionId: "sess-1", key: "not-a-key" }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+  await assert.rejects(
+    handle("desktop_unknown", {}),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+  );
+  assert.equal(fake.calls.length, before);
+});
+
+test("prepareSessionScratch creates a private home, shared bookmark and ledger entry", (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const sharedFiles = path.join(root, "shared");
+  fs.mkdirSync(sharedFiles, { recursive: true });
+  ledger.write(makeSessionRecord("sess-scratch"));
+  const adapter = createDesktopSessionAdapter({
+    driver: null,
+    ledger,
+    sessionsRoot,
+    sharedFiles,
+  });
+
+  const first = adapter.prepareSessionScratch("sess-scratch");
+  const second = adapter.prepareSessionScratch("sess-scratch");
+  const expectedHome = path.join(sessionsRoot, "sess-scratch", "home");
+  assert.equal(first.home, expectedHome);
+  assert.equal(first.sessionDir, path.join(sessionsRoot, "sess-scratch"));
+  assert.equal(second.home, expectedHome);
+
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(expectedHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(first.sessionDir).mode & 0o777, 0o700);
+  }
+  const bookmarks = fs.readFileSync(path.join(expectedHome, ".config", "gtk-3.0", "bookmarks"), "utf8");
+  assert.equal(bookmarks, `${pathToFileURL(sharedFiles).href} Shared\n`);
+  const record = ledger.read("sess-scratch");
+  assert.deepEqual(record.scratchDirs, [first.sessionDir]);
+
+  assert.throws(() => adapter.prepareSessionScratch("../escape"), (err) => err.code === DESKTOP_ERROR.INVALID_ARGS);
+});
+
+test("desktop_launch records pid/pgid, spawns a process group and cleans up child, grandchild, clipboard and scratch", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const sharedFiles = path.join(root, "shared");
+  const scriptDir = path.join(root, "scripts");
+  fs.mkdirSync(sharedFiles, { recursive: true });
+  fs.mkdirSync(scriptDir, { recursive: true });
+  const sessionId = "sess-launch";
+  ledger.write(makeSessionRecord(sessionId));
+
+  const { handler, state } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const init = await startFakeInitSock(t);
+  const adapter = createDesktopSessionAdapter({
+    driver: client,
+    ledger,
+    initSock: init.sockPath,
+    sessionsRoot,
+    sharedFiles,
+    display: ":99",
+    dbusAddress: "unix:path=/run/user/1000/bus",
+    allowlist: [process.execPath],
+  });
+
+  const launchScript = path.join(scriptDir, "trap-child.cjs");
+  const infoFile = path.join(root, "launched.json");
+  fs.writeFileSync(launchScript, `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+process.on("SIGTERM", () => {});
+const grand = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
+fs.writeFileSync(process.argv[2], JSON.stringify({
+  child: process.pid,
+  grand: grand.pid,
+  session: process.env.RIDEALONG_SESSION_ID,
+  home: process.env.HOME,
+  display: process.env.DISPLAY,
+  gtk: process.env.GTK_MODULES,
+  noAt: process.env.NO_AT_BRIDGE,
+  dbus: process.env.DBUS_SESSION_BUS_ADDRESS,
+  extra: process.env.RIDEALONG_TEST_EXTRA
+}));
+setInterval(() => {}, 1000);
+`);
+
+  const launched = await adapter.launchApp({
+    sessionId,
+    app: process.execPath,
+    args: [launchScript, infoFile],
+    env: { RIDEALONG_TEST_EXTRA: "yes" },
+  });
+  t.after(() => {
+    try { process.kill(-launched.pgid, "SIGKILL"); } catch { /* already cleaned up */ }
+    try { if (launched.pid) process.kill(launched.pid, "SIGKILL"); } catch { /* ignore */ }
+  });
+  assert.equal(launched.pgid, launched.pid);
+  assert.equal(launched.home, path.join(sessionsRoot, sessionId, "home"));
+
+  assert.ok(await waitFor(() => fs.existsSync(infoFile)), "launch script wrote its pid file");
+  const info = JSON.parse(fs.readFileSync(infoFile, "utf8"));
+  assert.equal(info.child, launched.pid);
+  assert.ok(Number.isInteger(info.grand) && info.grand > 0);
+  assert.equal(info.session, sessionId);
+  assert.equal(info.home, launched.home);
+  assert.equal(info.display, ":99");
+  assert.equal(info.gtk, "gail:atk-bridge");
+  assert.equal(info.noAt, "0");
+  assert.equal(info.dbus, "unix:path=/run/user/1000/bus");
+  assert.equal(info.extra, "yes");
+  assert.equal(isPidAlive(info.child), true);
+  assert.equal(isPidAlive(info.grand), true);
+  assert.equal(isProcessGroupAlive(launched.pgid), true);
+
+  let record = ledger.read(sessionId);
+  assert.ok(record.pids.includes(launched.pid));
+  assert.ok(record.pgids.includes(launched.pid));
+  assert.ok(record.scratchDirs.includes(path.join(sessionsRoot, sessionId)));
+  assert.ok(fs.existsSync(path.join(launched.home)));
+  assert.ok(fs.existsSync(path.join(launched.home, ".config", "gtk-3.0", "bookmarks")));
+
+  assert.ok(await waitFor(() => init.ops.some((op) =>
+    op.op === "register" && op.session === sessionId && op.pgid === launched.pgid,
+  )), "init registered the launched process group");
+
+  ledger.patch(sessionId, (rec) => {
+    rec.windows = [{ id: "0xabc", title: "Trap window" }];
+    return rec;
+  });
+
+  // Two writes keep the original human clipboard and the latest agent text.
+  adapter.recordClipboardWrite(sessionId, { previousText: "human original", writtenText: "agent first" });
+  adapter.recordClipboardWrite(sessionId, { previousText: "agent first", writtenText: "agent second" });
+  record = ledger.read(sessionId);
+  assert.equal(record.clipboard.previousText, "human original");
+  assert.equal(record.clipboard.writtenText, "agent second");
+  assert.equal(record.clipboard.agentWrote, true);
+  state.clipboard = "agent second";
+
+  const result = await adapter.cleanupDesktopSession(sessionId, { termMs: 200 });
+  assert.deepEqual(result, {
+    verified: true,
+    remainingPids: [],
+    remainingPgids: [],
+    remainingDirs: [],
+    clipboardRestored: true,
+    releasedInput: true,
+  });
+
+  // Both the SIGTERM-ignoring child and its grandchild are dead after group escalation.
+  assert.equal(isPidAlive(info.child), false);
+  assert.equal(isPidAlive(info.grand), false);
+  assert.equal(isProcessGroupAlive(launched.pgid), false);
+  assert.equal(fs.existsSync(path.join(sessionsRoot, sessionId)), false);
+  assert.equal(fs.existsSync(launched.home), false);
+
+  const releaseCalls = fake.findCalls("release_input");
+  assert.equal(releaseCalls.length, 1);
+  assert.equal(releaseCalls[0].params.sessionId, sessionId);
+
+  const cleanupCalls = fake.findCalls("session_cleanup");
+  assert.equal(cleanupCalls.length, 1);
+  assert.equal(cleanupCalls[0].params.sessionId, sessionId);
+  assert.ok(cleanupCalls[0].params.pids.includes(launched.pid));
+  assert.ok(cleanupCalls[0].params.pgids.includes(launched.pid));
+  assert.deepEqual(cleanupCalls[0].params.windowIds, ["0xabc"]);
+
+  const restoreCalls = fake.findCalls("clipboard_restore");
+  assert.equal(restoreCalls.length, 1);
+  assert.deepEqual(restoreCalls[0].params, {
+    sessionId,
+    expectedCurrent: "agent second",
+    restoreText: "human original",
+  });
+  assert.equal(state.clipboard, "human original");
+
+  assert.ok(await waitFor(() => init.ops.some((op) => op.op === "kill_session" && op.session === sessionId)));
+  assert.ok(await waitFor(() => init.ops.some((op) =>
+    op.op === "unregister" && op.session === sessionId && op.pgid === launched.pgid,
+  )));
+});
+
+test("cleanupDesktopSession restores clipboard only after agent writes and removes only safe scratch dirs", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const insideDir = path.join(sessionsRoot, "sess-clean");
+  const outsideDir = path.join(root, "outside-scratch");
+  fs.mkdirSync(path.join(insideDir, "home"), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, "keep.txt"), "keep");
+  ledger.write(makeSessionRecord("sess-clean", { scratchDirs: [insideDir, outsideDir] }));
+
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const adapter = createDesktopSessionAdapter({
+    driver: client,
+    ledger,
+    sessionsRoot,
+  });
+
+  const result = await adapter.cleanupDesktopSession("sess-clean", { termMs: 50 });
+  assert.equal(result.verified, true);
+  assert.equal(result.clipboardRestored, false);
+  assert.equal(result.releasedInput, true);
+  assert.equal(fake.findCalls("clipboard_restore").length, 0);
+  assert.equal(fs.existsSync(insideDir), false);
+  assert.equal(fs.existsSync(path.join(outsideDir, "keep.txt")), true);
+});
+
+test("desktop_launch denies invalid commands and reports immediate startup failures with stderr", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const adapter = createDesktopSessionAdapter({ driver: null, ledger, sessionsRoot });
+
+  for (const bad of ["", "   ", "xterm; rm -rf /", "/bin/sh -c id", "xterm && id", "../bin/sh", "-rf", "/bin/sh\n"]) {
+    await assert.rejects(
+      adapter.launchApp({ sessionId: "deny-test", app: bad }),
+      (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.LAUNCH_DENIED,
+      `rejects ${JSON.stringify(bad)}`,
+    );
+  }
+  await assert.rejects(
+    adapter.launchApp({ sessionId: "deny-test", app: process.execPath, args: [123] }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.LAUNCH_DENIED,
+  );
+  await assert.rejects(
+    adapter.launchApp({ sessionId: "deny-test", app: process.execPath, args: ["a\0b"] }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.LAUNCH_DENIED,
+  );
+  assert.equal(ledger.read("deny-test"), null, "denied launches do not create session records");
+
+  const restricted = createDesktopSessionAdapter({
+    driver: null,
+    ledger,
+    sessionsRoot,
+    allowlist: [process.execPath],
+  });
+  await assert.rejects(
+    restricted.launchApp({ sessionId: "deny-list", app: "/bin/sh", args: ["-c", "id"] }),
+    (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.LAUNCH_DENIED,
+  );
+
+  ledger.write(makeSessionRecord("fail-launch"));
+  await assert.rejects(
+    restricted.launchApp({
+      sessionId: "fail-launch",
+      app: process.execPath,
+      args: ["-e", "console.error('boom failed'); process.exit(3);"],
+      startupGraceMs: 1000,
+    }),
+    (err) => {
+      assert.ok(err instanceof DesktopError);
+      assert.equal(err.code, DESKTOP_ERROR.LAUNCH_DENIED);
+      assert.match(err.message, /boom failed/);
+      assert.match(err.details.stderr, /boom failed/);
+      assert.equal(err.details.exitCode, 3);
+      return true;
+    },
+  );
+  const record = ledger.read("fail-launch");
+  assert.deepEqual(record.pids, []);
+  assert.deepEqual(record.pgids, []);
+});

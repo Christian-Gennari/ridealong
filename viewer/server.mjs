@@ -10,8 +10,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import webpush from "web-push";
 import { WebSocketServer } from "ws";
+import { createDesktopClient } from "../desktop/client.mjs";
 import { createLedgerStore } from "../shared/ledger.mjs";
 import { SESSION_STATUS, retryWithBackoff, sleep } from "../shared/session-runtime.mjs";
+import { createRfbFilter } from "./rfb-filter.mjs";
 
 const HOST = process.env.VIEWER_HOST || "127.0.0.1";
 const PORT = Number(process.env.VIEWER_PORT || 6086);
@@ -24,9 +26,11 @@ const ACTIVITY_LIMIT = 40;
 const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
-const state = { mode: "auto", turns: [], activity: [] };
+const state = { mode: "auto", turns: [], activity: [], activeWindow: null };
 const sessions = new Map();
 const streams = new Set();
+let leaseToken = crypto.randomUUID();
+let blockedInputCount = 0;
 
 const ledgerStore = createLedgerStore({ dir: process.env.RIDEALONG_LEDGER_DIR || "/tmp/ridealong/ledger" });
 let ledgerWarned = false;
@@ -352,15 +356,45 @@ const held = (session) => state.mode === "control" && (!session || followed === 
 // Where a waiting agent stands: at the front its limit runs, behind it nothing does.
 const place = (turn) => turn === state.turns[0] ? { front: true, left: Math.max(0, turn.deadline - Date.now()) } : { front: false, left: null };
 const locked = () => state.mode === "watch" || (state.mode === "auto" && !state.turns.length);
+
+// The desktop driver is optional: the viewer keeps working without its socket.
+const desktopSockPath = () => process.env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock";
+let desktopDriver = null;
+const getDesktopDriver = () => {
+  if (!process.env.RIDEALONG_DESKTOP_SOCK && !fs.existsSync(desktopSockPath())) return null;
+  if (!desktopDriver) {
+    try {
+      desktopDriver = createDesktopClient({ socketPath: desktopSockPath() });
+    } catch {
+      return null;
+    }
+  }
+  return desktopDriver;
+};
+const driverCall = (method, params) => {
+  const driver = getDesktopDriver();
+  if (!driver || typeof driver[method] !== "function") return Promise.resolve();
+  try {
+    return Promise.resolve(driver[method](params));
+  } catch (err) {
+    return Promise.reject(err);
+  }
+};
+const syncDriverLease = () => {
+  driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() }).catch(() => {});
+};
+
 const view = () => {
   const rawCurrent = sessions.get(followed);
   const current = isOpenSession(rawCurrent) ? rawCurrent : null;
   return {
     mode: state.mode, turn: state.turns[0] ?? null, waiting: Math.max(0, state.turns.length - 1),
     agent: current?.text ? { name: current.label, text: current.text, at: current.at } : null,
+    activeWindow: current?.activeWindow ?? state.activeWindow ?? null,
     sessions: [...sessions.values()].filter(listed).map((x) => ({
       id: x.id, label: x.label, followed: x.id === followed, text: x.text, at: x.at,
       needsYou: state.turns.some((t) => t.session === x.id),
+      activeWindow: x.activeWindow ?? null,
     })),
     elsewhere: followed === null && pinned,
     turnHere: state.turns[0]?.session === followed,
@@ -379,13 +413,17 @@ const startFront = () => {
 const publish = () => {
   startFront();
   shownSessions = [...sessions.values()].filter(listed).map((x) => x.id).join();
+  const beforeFollowed = followed;
   pickFollowed();
+  const followedChanged = followed !== beforeFollowed;
+  if (followedChanged) syncDriverLease();
   activateTab();
   const frame = `data: ${JSON.stringify(view())}\n\n`;
   for (const res of streams) res.write(frame);
   const ready = waiters;
   waiters = [];
   ready.forEach((wake) => wake());
+  return followedChanged;
 };
 
 const log = (who, text, extra) => {
@@ -542,6 +580,7 @@ const api = {
       sessions: all.length - closingSessions,
       closingSessions,
       cleanupIncidents,
+      blockedInputCount,
     });
   },
   "POST /api/brave/restart": (req, res) => {
@@ -576,7 +615,21 @@ const api = {
   "GET /api/gate": async (req, res, url) => {
     const session = url.searchParams.get("session");
     if (held(session)) await nextChange();
-    json(res, 200, { go: !held(session) });
+    json(res, 200, { go: !held(session), leaseToken });
+  },
+  "POST /api/control/lease": async (req, res) => {
+    const { sessionId } = await readBody(req);
+    if (held(sessionId)) return json(res, 409, { ok: false, locked: true });
+    json(res, 200, { ok: true, leaseToken, ownerSessionId: sessionId || followed, locked: false });
+  },
+  "POST /api/control/revoke": async (req, res) => {
+    const { reason } = await readBody(req);
+    leaseToken = crypto.randomUUID();
+    state.mode = "control";
+    log("You", reason ? `Revoked control: ${clip(reason, 60)}` : "Took control");
+    driverCall("leaseRevoke", { reason }).catch(() => {});
+    publish();
+    json(res, 200, { ok: true, leaseToken });
   },
   "POST /api/session": async (req, res) => {
     const { agent, label: wanted, text, target } = await readBody(req);
@@ -662,7 +715,7 @@ const api = {
   },
   "POST /api/follow": async (req, res) => {
     const { id } = await readBody(req);
-    if (sessions.has(id)) { followed = id; pinned = true; activated = null; publish(); }
+    if (sessions.has(id)) { followed = id; pinned = true; activated = null; if (!publish()) syncDriverLease(); }
     json(res, 200, {});
   },
   // From the Ridealong extension: the human clicked a tab in Brave.
@@ -671,8 +724,26 @@ const api = {
     const id = sessions.has(session) ? session : null;
     // Tab changes an agent just caused aren't the human's choice.
     if (Date.now() < agentTabsUntil) return json(res, 200, { taken: false, retry: agentTabsUntil - Date.now() });
-    if (id !== followed) { followed = id; pinned = true; activated = sessions.get(id)?.target ?? null; publish(); }
+    if (id !== followed) { followed = id; pinned = true; activated = sessions.get(id)?.target ?? null; if (!publish()) syncDriverLease(); }
     json(res, 200, { taken: true });
+  },
+  // Native desktop window focus reported by the driver.
+  "POST /api/session/focus": async (req, res) => {
+    const { sessionId, windowId, title, wmClass, pid } = await readBody(req);
+    const activeWindow = {
+      id: windowId,
+      title: clip(title, 120),
+      wmClass: clip(wmClass, 60),
+      pid,
+    };
+    state.activeWindow = activeWindow;
+    const current = sessions.get(sessionId);
+    if (current) {
+      current.activeWindow = activeWindow;
+      current.seen = Date.now();
+    }
+    publish();
+    json(res, 200, { ok: true });
   },
   "POST /api/handover": async (req, res) => {
     const { session, reason, minutes, kind, host } = await readBody(req);
@@ -687,7 +758,7 @@ const api = {
     log(turn.agent, turn.kind === "approval" ? `Wants to act on ${turn.host}` : `Asked you: ${turn.reason}`, { ask: true, session, turn: turn.id });
     notify(turn);
     pushTurn(turn);
-    publish();
+    if (!publish()) syncDriverLease();
     json(res, 200, { id: turn.id, ...place(turn) });
   },
   "GET /api/handover/wait": async (req, res, url) => {
@@ -702,7 +773,7 @@ const api = {
     const turn = state.turns.find((t) => t.id === id);
     if (turn) log(turn.agent, "Stopped waiting for you", { ask: true, session: turn.session, answers: turn.id, waited: Date.now() - turn.at });
     state.turns = state.turns.filter((t) => t.id !== id);
-    publish();
+    if (!publish()) syncDriverLease();
     json(res, 200, {});
   },
   // Names the turn, so a double click or a second device can't answer the next one.
@@ -719,7 +790,7 @@ const api = {
     }
     if (!state.turns.length) pinned = false;
     if (state.mode === "control" && !state.turns.length) state.mode = "auto";
-    publish();
+    if (!publish()) syncDriverLease();
     json(res, 200, {});
   },
   "POST /api/mode": async (req, res) => {
@@ -728,7 +799,7 @@ const api = {
     if (mode !== state.mode && mode === "control") log("You", "Took control");
     if (mode !== state.mode && state.mode === "control") log("You", "Released control");
     state.mode = mode;
-    publish();
+    if (!publish()) syncDriverLease();
     json(res, 200, {});
   },
 };
@@ -785,8 +856,26 @@ server.on("upgrade", (req, socket, head) => {
   if (url.pathname !== "/websockify" || !hostAllowed(req) || !authorised(req, url) || !sameOrigin(req)) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
     const vnc = net.connect(VNC_PORT, "127.0.0.1");
-    vnc.on("data", (d) => { if (ws.readyState === ws.OPEN) ws.send(d); });
-    ws.on("message", (d) => vnc.write(d));
+    const filter = createRfbFilter({
+      isInputAllowed: () => !locked(),
+      onBlocked: (type) => { blockedInputCount += 1; },
+      onProtocolError: () => { vnc.destroy(); ws.close(1002, "rfb protocol error"); },
+    });
+    vnc.on("data", (d) => {
+      const result = filter.onServerData(d);
+      if (result.error) return;
+      if (ws.readyState === ws.OPEN) ws.send(d);
+    });
+    // Only parsed client frames reach the VNC server; locked input is dropped.
+    ws.on("message", (d) => {
+      const result = filter.onClientData(d);
+      if (result.error) {
+        vnc.destroy();
+        if (ws.readyState === ws.OPEN) ws.close(1002, "rfb protocol error");
+        return;
+      }
+      for (const frame of result.forward) vnc.write(frame);
+    });
     vnc.on("close", () => ws.close());
     vnc.on("error", () => ws.close());
     ws.on("close", () => vnc.destroy());

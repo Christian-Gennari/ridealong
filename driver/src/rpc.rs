@@ -1,0 +1,1797 @@
+use std::ffi::c_void;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+
+use crate::atspi;
+use crate::session::{DriverError, HeldRelease, Rect, SessionManager, SnapshotRef};
+use crate::x11::input::{
+    button_code, button_name, char_to_keysym, named_key_to_keysym, KEYSYM_ALT_L, KEYSYM_ALT_R,
+    KEYSYM_BACKSPACE, KEYSYM_CONTROL_L, KEYSYM_CONTROL_R, KEYSYM_DELETE, KEYSYM_DOWN,
+    KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_F1, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_PAGE_DOWN,
+    KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R, KEYSYM_SPACE,
+    KEYSYM_SUPER_L, KEYSYM_SUPER_R, KEYSYM_TAB, KEYSYM_UP,
+};
+use crate::x11::windows::WindowInfo;
+use crate::x11::X11Backend;
+
+pub struct ServeOptions {
+    pub socket: PathBuf,
+    pub display: String,
+    pub backend: String,
+}
+
+static SERVE_SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+struct SocketCleanup {
+    path: PathBuf,
+}
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct SignalPipe {
+    read_fd: i32,
+    write_fd: i32,
+}
+
+impl SignalPipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0i32; 2];
+        let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn install_handlers(&self) -> io::Result<()> {
+        SERVE_SIGNAL_WRITE_FD.store(self.write_fd, Ordering::SeqCst);
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = serve_signal_handler as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if libc::signal(libc::SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&self) {
+        let mut buffer = [0u8; 128];
+        loop {
+            let count = unsafe {
+                libc::read(
+                    self.read_fd,
+                    buffer.as_mut_ptr() as *mut c_void,
+                    buffer.len(),
+                )
+            };
+            if count > 0 {
+                continue;
+            }
+            if count == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        SERVE_SIGNAL_WRITE_FD.store(-1, Ordering::SeqCst);
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+extern "C" fn serve_signal_handler(_signal: libc::c_int) {
+    let write_fd = SERVE_SIGNAL_WRITE_FD.load(Ordering::SeqCst);
+    if write_fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            libc::write(write_fd, &byte as *const u8 as *const c_void, 1);
+        }
+    }
+}
+
+struct Shared {
+    display: String,
+    sessions: Mutex<SessionManager>,
+    x11: Mutex<X11Backend>,
+    shutting_down: AtomicBool,
+}
+
+fn lock_sessions(shared: &Shared) -> MutexGuard<'_, SessionManager> {
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_x11(shared: &Shared) -> MutexGuard<'_, X11Backend> {
+    shared
+        .x11
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Shared {
+    fn ensure_lease(
+        &self,
+        sessions: &SessionManager,
+        session_id: &str,
+        token: Option<&str>,
+    ) -> Result<(), DriverError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(DriverError::ControlLocked(
+                "driver is shutting down".to_string(),
+            ));
+        }
+        sessions.check_lease(session_id, token)
+    }
+
+    fn tick_watchdogs(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let releases = {
+            let mut sessions = lock_sessions(self);
+            sessions.drain_expired(Instant::now())
+        };
+        if releases.is_empty() {
+            return;
+        }
+        let mut x11 = lock_x11(self);
+        let _ = perform_releases(&mut x11, &releases);
+    }
+
+    fn release_all_held(&self) -> (Vec<String>, Vec<String>) {
+        let releases = {
+            let mut sessions = lock_sessions(self);
+            sessions.drain_all_input()
+        };
+        let mut x11 = lock_x11(self);
+        perform_releases(&mut x11, &releases)
+    }
+}
+
+fn perform_releases(
+    x11: &mut X11Backend,
+    releases: &[HeldRelease],
+) -> (Vec<String>, Vec<String>) {
+    let mut released_keys = Vec::new();
+    let mut released_buttons = Vec::new();
+    for release in releases {
+        for (code, name) in &release.keys {
+            let _ = x11.key_release(*code);
+            released_keys.push(name.clone());
+        }
+        for (code, name) in &release.buttons {
+            let _ = x11.button_release(*code);
+            released_buttons.push(name.clone());
+        }
+    }
+    let _ = x11.sync();
+    (released_keys, released_buttons)
+}
+
+pub fn run(options: ServeOptions) -> Result<i32, String> {
+    match options.backend.as_str() {
+        "auto" | "x11" => {}
+        other => {
+            return Err(format!(
+                "unsupported backend '{other}' (expected 'auto' or 'x11')"
+            ))
+        }
+    }
+
+    let x11 = X11Backend::connect(&options.display)?;
+    let shared = Arc::new(Shared {
+        display: options.display.clone(),
+        sessions: Mutex::new(SessionManager::new()),
+        x11: Mutex::new(x11),
+        shutting_down: AtomicBool::new(false),
+    });
+
+    let listener = setup_listener(&options.socket)
+        .map_err(|error| format!("failed to bind desktop socket {}: {error}", options.socket.display()))?;
+    let _socket_cleanup = SocketCleanup {
+        path: options.socket.clone(),
+    };
+    let pipe = SignalPipe::new().map_err(|error| format!("failed to create signal pipe: {error}"))?;
+    pipe.install_handlers()
+        .map_err(|error| format!("failed to install signal handlers: {error}"))?;
+
+    loop {
+        shared.tick_watchdogs();
+        let mut pollfds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pipe.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 100) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("ridealong-desktop serve: poll failed: {error}");
+            break;
+        }
+        if pollfds[1].revents != 0 {
+            pipe.drain();
+            break;
+        }
+        if ready > 0 && pollfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let shared = Arc::clone(&shared);
+                        thread::spawn(move || handle_client(stream, shared));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        eprintln!("ridealong-desktop serve: accept failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    shared.shutting_down.store(true, Ordering::SeqCst);
+    let _ = shared.release_all_held();
+    drop(listener);
+    Ok(0)
+}
+
+fn setup_listener(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn handle_client(stream: UnixStream, shared: Arc<Shared>) {
+    let reader_stream = match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut writer = stream;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(response) = handle_json_line(&shared, trimmed) else {
+                    continue;
+                };
+                if writer.write_all(response.as_bytes()).is_err()
+                    || writer.write_all(b"\n").is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_json_line(shared: &Shared, line: &str) -> Option<String> {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(error_json(
+                Value::Null,
+                -32700,
+                format!("parse error: {error}"),
+                "invalid_args",
+            ));
+        }
+    };
+    if !value.is_object() {
+        return Some(error_json(
+            Value::Null,
+            -32600,
+            "invalid request: expected a JSON object",
+            "invalid_args",
+        ));
+    }
+    let id = value.get("id").cloned();
+    let id_for_response = id.clone().unwrap_or(Value::Null);
+    let jsonrpc_ok = value.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    if !jsonrpc_ok {
+        return if id.is_none() {
+            Some(error_json(
+                Value::Null,
+                -32600,
+                "invalid request: jsonrpc must be \"2.0\"",
+                "invalid_args",
+            ))
+        } else {
+            Some(error_json(
+                id_for_response,
+                -32600,
+                "invalid request: jsonrpc must be \"2.0\"",
+                "invalid_args",
+            ))
+        };
+    }
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
+        return Some(error_json(
+            id_for_response,
+            -32600,
+            "invalid request: missing method",
+            "invalid_args",
+        ));
+    };
+    let params = match value.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Some(error_json(
+                id_for_response,
+                -32602,
+                "invalid params: expected an object",
+                "invalid_args",
+            ));
+        }
+    };
+
+    let result = dispatch_method(shared, method, &params);
+    if id.is_none() {
+        return None;
+    }
+    Some(match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id_for_response, "result": result}).to_string(),
+        Err(error) => error_json(
+            id_for_response,
+            error.code(),
+            error.message(),
+            error.machine_code(),
+        ),
+    })
+}
+
+enum RpcError {
+    Driver(DriverError),
+    MethodNotFound(String),
+}
+
+impl From<DriverError> for RpcError {
+    fn from(error: DriverError) -> Self {
+        RpcError::Driver(error)
+    }
+}
+
+impl RpcError {
+    fn code(&self) -> i32 {
+        match self {
+            RpcError::Driver(error) => error.rpc_code(),
+            RpcError::MethodNotFound(_) => -32601,
+        }
+    }
+
+    fn machine_code(&self) -> &'static str {
+        match self {
+            RpcError::Driver(error) => error.machine_code(),
+            RpcError::MethodNotFound(_) => "unsupported_capability",
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            RpcError::Driver(error) => error.message().to_string(),
+            RpcError::MethodNotFound(message) => message.clone(),
+        }
+    }
+}
+
+fn error_json(id: Value, code: i32, message: impl Into<String>, machine_code: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+            "data": {"code": machine_code}
+        }
+    })
+    .to_string()
+}
+
+fn dispatch_method(shared: &Shared, method: &str, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    let result = match method {
+        "capabilities" => method_capabilities(shared),
+        "screenshot" => method_screenshot(shared, params),
+        "windows" => method_windows(shared, params),
+        "focus_window" => method_focus_window(shared, params),
+        "close_window" => method_close_window(shared, params),
+        "snapshot" => method_snapshot(shared, params),
+        "click" => method_click(shared, params),
+        "move" => method_move(shared, params),
+        "drag" => method_drag(shared, params),
+        "scroll" => method_scroll(shared, params),
+        "type_text" => method_type_text(shared, params),
+        "key" => method_key(shared, params),
+        "clipboard_get" => method_clipboard_get(shared, params),
+        "clipboard_set" => method_clipboard_set(shared, params),
+        "clipboard_restore" => method_clipboard_restore(shared, params),
+        "release_input" => method_release_input(shared, params),
+        "lease_set" => method_lease_set(shared, params),
+        "lease_revoke" => method_lease_revoke(shared, params),
+        "session_cleanup" => method_session_cleanup(shared, params),
+        other => {
+            return Err(RpcError::MethodNotFound(format!(
+                "unknown method '{other}'"
+            )))
+        }
+    };
+    result.map_err(RpcError::from)
+}
+
+fn invalid_args(message: impl Into<String>) -> DriverError {
+    DriverError::InvalidArgs(message.into())
+}
+
+fn req_string(params: &Map<String, Value>, name: &str) -> Result<String, DriverError> {
+    match params.get(name) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        None => Err(invalid_args(format!("missing required string parameter '{name}'"))),
+        Some(_) => Err(invalid_args(format!("parameter '{name}' must be a string"))),
+    }
+}
+
+fn req_nonempty_string(params: &Map<String, Value>, name: &str) -> Result<String, DriverError> {
+    let value = req_string(params, name)?;
+    if value.is_empty() {
+        return Err(invalid_args(format!(
+            "parameter '{name}' must be a non-empty string"
+        )));
+    }
+    Ok(value)
+}
+
+fn opt_string(params: &Map<String, Value>, name: &str) -> Result<Option<String>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(invalid_args(format!("parameter '{name}' must be a string"))),
+    }
+}
+
+fn req_session(params: &Map<String, Value>) -> Result<String, DriverError> {
+    req_nonempty_string(params, "sessionId")
+}
+
+fn value_as_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().map(|number| number.min(i64::MAX as u64) as i64))
+}
+
+fn value_as_f64(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|number| number.is_finite())
+}
+
+fn req_i32(params: &Map<String, Value>, name: &str) -> Result<i32, DriverError> {
+    let Some(value) = params.get(name) else {
+        return Err(invalid_args(format!(
+            "missing required numeric parameter '{name}'"
+        )));
+    };
+    let number = if let Some(integer) = value_as_i64(value) {
+        integer as f64
+    } else if let Some(float) = value_as_f64(value) {
+        float
+    } else {
+        return Err(invalid_args(format!(
+            "parameter '{name}' must be a number"
+        )));
+    };
+    if number < i32::MIN as f64 || number > i32::MAX as f64 {
+        return Err(invalid_args(format!(
+            "parameter '{name}' is out of range"
+        )));
+    }
+    Ok(number.round() as i32)
+}
+
+fn opt_i32(params: &Map<String, Value>, name: &str) -> Result<Option<i32>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => req_i32(params, name).map(Some),
+    }
+}
+
+fn req_u32(params: &Map<String, Value>, name: &str) -> Result<u32, DriverError> {
+    let Some(value) = params.get(name) else {
+        return Err(invalid_args(format!(
+            "missing required unsigned integer parameter '{name}'"
+        )));
+    };
+    let Some(integer) = value_as_i64(value) else {
+        return Err(invalid_args(format!(
+            "parameter '{name}' must be an unsigned integer"
+        )));
+    };
+    if integer < 0 || integer > u32::MAX as i64 {
+        return Err(invalid_args(format!(
+            "parameter '{name}' is out of range"
+        )));
+    }
+    Ok(integer as u32)
+}
+
+fn opt_u32(params: &Map<String, Value>, name: &str) -> Result<Option<u32>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => req_u32(params, name).map(Some),
+    }
+}
+
+fn parse_window_id_string(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+fn parse_window_id_value(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(_) => value_as_i64(value).and_then(|integer| {
+            if (0..=u32::MAX as i64).contains(&integer) {
+                Some(integer as u32)
+            } else {
+                None
+            }
+        }),
+        Value::String(text) => parse_window_id_string(text),
+        _ => None,
+    }
+}
+
+fn req_window_id(params: &Map<String, Value>, name: &str) -> Result<u32, DriverError> {
+    let Some(value) = params.get(name) else {
+        return Err(invalid_args(format!(
+            "missing required window id parameter '{name}'"
+        )));
+    };
+    parse_window_id_value(value)
+        .ok_or_else(|| invalid_args(format!("parameter '{name}' must be a window id (integer or hex string)")))
+}
+
+fn opt_window_id(params: &Map<String, Value>, name: &str) -> Result<Option<u32>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => req_window_id(params, name).map(Some),
+    }
+}
+
+fn opt_window_id_array(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Vec<u32>>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => {
+            let mut result = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(window_id) = parse_window_id_value(value) else {
+                    return Err(invalid_args(format!(
+                        "parameter '{name}' must be an array of window ids"
+                    )));
+                };
+                result.push(window_id);
+            }
+            Ok(Some(result))
+        }
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be an array of window ids"
+        ))),
+    }
+}
+
+fn parse_region(params: &Map<String, Value>) -> Result<Option<Rect>, DriverError> {
+    let Some(value) = params.get("region") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(object) = value.as_object() else {
+        return Err(invalid_args("parameter 'region' must be an object"));
+    };
+    let x = req_i32(object, "x")?;
+    let y = req_i32(object, "y")?;
+    let width = req_u32(object, "width")?;
+    let height = req_u32(object, "height")?;
+    if width == 0 || height == 0 {
+        return Err(invalid_args("region width and height must be positive"));
+    }
+    Ok(Some(Rect {
+        x,
+        y,
+        width,
+        height,
+    }))
+}
+
+fn opt_bool(
+    params: &Map<String, Value>,
+    name: &str,
+    default: bool,
+) -> Result<bool, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be a boolean"
+        ))),
+    }
+}
+
+fn req_f64(params: &Map<String, Value>, name: &str) -> Result<f64, DriverError> {
+    let Some(value) = params.get(name) else {
+        return Err(invalid_args(format!(
+            "missing required numeric parameter '{name}'"
+        )));
+    };
+    value_as_f64(value)
+        .ok_or_else(|| invalid_args(format!("parameter '{name}' must be a finite number")))
+}
+
+fn opt_f64(params: &Map<String, Value>, name: &str) -> Result<Option<f64>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => req_f64(params, name).map(Some),
+    }
+}
+
+fn opt_string_array(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Vec<String>>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => {
+            let mut result = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(text) = value.as_str() else {
+                    return Err(invalid_args(format!(
+                        "parameter '{name}' must be an array of strings"
+                    )));
+                };
+                result.push(text.to_string());
+            }
+            Ok(Some(result))
+        }
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be an array of strings"
+        ))),
+    }
+}
+
+fn opt_i32_array(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Vec<i32>>, DriverError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => {
+            let mut result = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(integer) = value_as_i64(value) else {
+                    return Err(invalid_args(format!(
+                        "parameter '{name}' must be an array of integers"
+                    )));
+                };
+                if integer < i32::MIN as i64 || integer > i32::MAX as i64 {
+                    return Err(invalid_args(format!(
+                        "parameter '{name}' is out of range"
+                    )));
+                }
+                result.push(integer as i32);
+            }
+            Ok(Some(result))
+        }
+        Some(_) => Err(invalid_args(format!(
+            "parameter '{name}' must be an array of integers"
+        ))),
+    }
+}
+
+fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
+    let (width, height, xtest, xshm) = {
+        let mut x11 = lock_x11(shared);
+        let (width, height) = x11.screen_size()?;
+        (width, height, x11.has_xtest(), x11.has_xshm())
+    };
+    let atspi_available = atspi::is_available();
+    Ok(json!({
+        "backend": "x11",
+        "display": shared.display,
+        "width": width,
+        "height": height,
+        "atspi": atspi_available,
+        "xtest": xtest,
+        "xshm": xshm,
+        "overlay": false
+    }))
+}
+
+fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = opt_string(params, "sessionId")?;
+    let window_id = opt_window_id(params, "windowId")?;
+    let region = parse_region(params)?;
+    if let Some(format) = opt_string(params, "format")? {
+        if !format.eq_ignore_ascii_case("png") {
+            return Err(DriverError::UnsupportedCapability(format!(
+                "screenshot format '{format}' is not supported; only png is available"
+            )));
+        }
+    }
+    let (width, height, png) = {
+        let mut x11 = lock_x11(shared);
+        x11.screenshot_png(window_id, region)?
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+    Ok(json!({
+        "width": width,
+        "height": height,
+        "mimeType": "image/png",
+        "dataBase64": data,
+        "data": data
+    }))
+}
+
+fn method_windows(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    if let Some(session) = opt_string(params, "sessionId")? {
+        let _ = session;
+    }
+    let list = {
+        let mut x11 = lock_x11(shared);
+        x11.list_windows()?
+    };
+    serde_json::to_value(list).map_err(|error| DriverError::Internal(error.to_string()))
+}
+
+fn method_focus_window(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = req_session(params)?;
+    let window_id = req_window_id(params, "windowId")?;
+    {
+        let mut x11 = lock_x11(shared);
+        x11.focus_window(window_id)?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn method_close_window(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = req_session(params)?;
+    let window_id = req_window_id(params, "windowId")?;
+    let force = opt_bool(params, "force", false)?;
+    let closed = {
+        let mut x11 = lock_x11(shared);
+        x11.close_window(window_id, force)?
+    };
+    Ok(json!({"ok": true, "closed": closed}))
+}
+
+struct RawTreeEntry {
+    role: String,
+    name: String,
+    bounds: Rect,
+    actions: Vec<String>,
+    states: Vec<String>,
+    text: Option<String>,
+    window_id: u32,
+    parent_index: Option<usize>,
+}
+
+fn overlap_area(a: &Rect, b: &Rect) -> u64 {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.width as i32).min(b.x + b.width as i32);
+    let bottom = (a.y + a.height as i32).min(b.y + b.height as i32);
+    if right <= left || bottom <= top {
+        0
+    } else {
+        (right - left) as u64 * (bottom - top) as u64
+    }
+}
+
+fn pick_window_id(
+    bounds: &Rect,
+    windows: &[WindowInfo],
+    active: Option<u32>,
+) -> u32 {
+    let mut best: Option<(u64, u32)> = None;
+    for window in windows {
+        let area = overlap_area(bounds, &window.bounds);
+        if area > 0 && best.map(|(best_area, _)| area > best_area).unwrap_or(true) {
+            best = Some((area, window.id));
+        }
+    }
+    if let Some((_, id)) = best {
+        return id;
+    }
+    if let Some(active) = active {
+        if windows.iter().any(|window| window.id == active) {
+            return active;
+        }
+    }
+    windows.first().map(|window| window.id).unwrap_or(0)
+}
+
+fn method_snapshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = opt_string(params, "sessionId")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let window_id_filter = opt_window_id(params, "windowId")?;
+    let max_depth = opt_u32(params, "maxDepth")?.unwrap_or(6).clamp(1, 20);
+    let max_nodes = opt_u32(params, "maxNodes")?.unwrap_or(400).clamp(1, 2000) as usize;
+    let captured_wall = SystemTime::now();
+    let now = Instant::now();
+
+    let (windows_list, screen_width, screen_height) = {
+        let mut x11 = lock_x11(shared);
+        let windows_list = x11.list_windows()?;
+        let (screen_width, screen_height) = x11.screen_size()?;
+        (windows_list, screen_width, screen_height)
+    };
+
+    let windows: Vec<WindowInfo> = if let Some(filter) = window_id_filter {
+        let filtered: Vec<WindowInfo> = windows_list
+            .windows
+            .iter()
+            .filter(|window| window.id == filter)
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            return Err(DriverError::InvalidArgs(format!(
+                "window {filter} was not found"
+            )));
+        }
+        filtered
+    } else {
+        windows_list.windows.clone()
+    };
+
+    let mut raw_entries = Vec::new();
+    if let Some(atspi_nodes) = atspi::capture_tree(max_depth, max_nodes) {
+        raw_entries.reserve(atspi_nodes.len());
+        for node in atspi_nodes {
+            let window_id = if window_id_filter.is_some() {
+                if let Some(filter) = window_id_filter {
+                    let overlap = overlap_area(
+                        &node.bounds,
+                        &windows
+                            .iter()
+                            .find(|window| window.id == filter)
+                            .map(|window| window.bounds)
+                            .unwrap_or(Rect {
+                                x: 0,
+                                y: 0,
+                                width: 0,
+                                height: 0,
+                            }),
+                    );
+                    if overlap == 0 {
+                        continue;
+                    }
+                    filter
+                } else {
+                    0
+                }
+            } else {
+                pick_window_id(&node.bounds, &windows, windows_list.active_window_id)
+            };
+            raw_entries.push(RawTreeEntry {
+                role: node.role,
+                name: node.name,
+                bounds: node.bounds,
+                actions: node.actions,
+                states: node.states,
+                text: node.text,
+                window_id,
+                parent_index: node.parent,
+            });
+        }
+    }
+
+    if raw_entries.is_empty() {
+        for window in &windows {
+            let name = if !window.title.is_empty() {
+                window.title.clone()
+            } else if !window.wm_class.is_empty() {
+                window.wm_class.clone()
+            } else {
+                format!("window-{}", window.id)
+            };
+            let mut states = vec!["visible".to_string()];
+            if window.focused {
+                states.push("focused".to_string());
+            }
+            raw_entries.push(RawTreeEntry {
+                role: "window".to_string(),
+                name,
+                bounds: window.bounds,
+                actions: vec!["activate".to_string(), "close".to_string()],
+                states,
+                text: None,
+                window_id: window.id,
+                parent_index: None,
+            });
+        }
+    }
+
+    let snapshot_refs: Vec<SnapshotRef> = raw_entries
+        .iter()
+        .map(|entry| SnapshotRef {
+            role: entry.role.clone(),
+            name: entry.name.clone(),
+            bounds: entry.bounds,
+            window_id: entry.window_id,
+        })
+        .collect();
+
+    let (generation, names, _expires_at) = {
+        let mut sessions = lock_sessions(shared);
+        sessions.assign_snapshot(&session_id, now, snapshot_refs)
+    };
+
+    let mut tree = Vec::with_capacity(raw_entries.len());
+    for (index, entry) in raw_entries.into_iter().enumerate() {
+        let ref_name = names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("e{}", index + 1));
+        let mut object = json!({
+            "ref": ref_name,
+            "role": entry.role,
+            "name": entry.name,
+            "bounds": entry.bounds,
+            "actions": entry.actions,
+            "states": entry.states,
+            "windowId": entry.window_id
+        });
+        if let Some(text) = entry.text {
+            object["text"] = Value::String(text);
+        }
+        if let Some(parent_index) = entry.parent_index {
+            if let Some(parent_ref) = names.get(parent_index) {
+                object["parentRef"] = Value::String(parent_ref.clone());
+            }
+        }
+        tree.push(object);
+    }
+
+    let windows_value = serde_json::to_value(&windows)
+        .map_err(|error| DriverError::Internal(error.to_string()))?;
+
+    Ok(json!({
+        "generation": generation,
+        "capturedAt": format_iso8601(captured_wall),
+        "screen": {"width": screen_width, "height": screen_height},
+        "activeWindowId": windows_list.active_window_id,
+        "windows": windows_value,
+        "tree": tree
+    }))
+}
+
+fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
+    let button_name_arg = opt_string(params, "button")?.unwrap_or_else(|| "left".to_string());
+    let button = button_code(&button_name_arg).ok_or_else(|| {
+        invalid_args(format!(
+            "unknown mouse button '{button_name_arg}' (expected left, middle or right)"
+        ))
+    })?;
+    let count = if let Some(value) = params.get("count") {
+        if value.is_null() {
+            1
+        } else {
+            let count = req_u32(params, "count")?;
+            if count != 1 && count != 2 {
+                return Err(invalid_args("parameter 'count' must be 1 or 2"));
+            }
+            count
+        }
+    } else if let Some(value) = params.get("clickCount") {
+        if value.is_null() {
+            1
+        } else {
+            let count = req_u32(params, "clickCount")?;
+            if !(1..=3).contains(&count) {
+                return Err(invalid_args("parameter 'clickCount' must be 1, 2 or 3"));
+            }
+            count
+        }
+    } else {
+        1
+    };
+    let ref_id = opt_string(params, "ref")?;
+    let modifier_names = opt_string_array(params, "modifiers")?.unwrap_or_default();
+    let modifier_specs: Vec<(u8, String)> = if modifier_names.is_empty() {
+        Vec::new()
+    } else {
+        let x11 = lock_x11(shared);
+        let mut specs: Vec<(u8, String)> = Vec::new();
+        for modifier in &modifier_names {
+            let keysym = named_key_to_keysym(modifier)
+                .ok_or_else(|| invalid_args(format!("unknown modifier name '{modifier}'")))?;
+            let (keycode, _) = x11.lookup_keysym(keysym).ok_or_else(|| {
+                DriverError::UnsupportedCapability(format!(
+                    "no keycode is mapped for modifier '{modifier}'"
+                ))
+            })?;
+            if !specs.iter().any(|(existing, _)| *existing == keycode) {
+                specs.push((keycode, canonical_key_name(keysym, modifier)));
+            }
+        }
+        specs
+    };
+
+    let point = {
+        let mut sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        if let Some(ref_id) = ref_id {
+            sessions.resolve_ref_center(&session_id, &ref_id, Instant::now())?
+        } else {
+            let x = req_i32(params, "x")?;
+            let y = req_i32(params, "y")?;
+            (x, y)
+        }
+    };
+
+    for click_index in 0..count {
+        let mut newly_pressed: Vec<u8> = Vec::new();
+        {
+            let mut sessions = lock_sessions(shared);
+            shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+            let mut x11 = lock_x11(shared);
+            x11.move_pointer(point.0, point.1)?;
+            for (keycode, name) in &modifier_specs {
+                if !sessions.is_key_held(&session_id, *keycode) {
+                    if let Err(error) = x11.key_press(*keycode) {
+                        for pressed in newly_pressed.iter().rev() {
+                            let _ = x11.key_release(*pressed);
+                            sessions.remove_key(&session_id, *pressed);
+                        }
+                        return Err(error);
+                    }
+                    sessions.record_key_down(
+                        &session_id,
+                        *keycode,
+                        name.clone(),
+                        Instant::now(),
+                    );
+                    newly_pressed.push(*keycode);
+                }
+            }
+            if let Err(error) = x11.button_press(button) {
+                for pressed in newly_pressed.iter().rev() {
+                    let _ = x11.key_release(*pressed);
+                    sessions.remove_key(&session_id, *pressed);
+                }
+                return Err(error);
+            }
+            x11.sync()?;
+            sessions.record_button_down(
+                &session_id,
+                button,
+                button_name(button),
+                Instant::now(),
+            );
+        }
+        thread::sleep(Duration::from_millis(12));
+        {
+            let mut sessions = lock_sessions(shared);
+            if let Err(error) =
+                shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())
+            {
+                sessions.remove_button(&session_id, button);
+                let mut x11 = lock_x11(shared);
+                let _ = x11.button_release(button);
+                for pressed in newly_pressed.iter().rev() {
+                    sessions.remove_key(&session_id, *pressed);
+                    let _ = x11.key_release(*pressed);
+                }
+                let _ = x11.sync();
+                return Err(error);
+            }
+            let mut x11 = lock_x11(shared);
+            let mut result = x11.button_release(button);
+            if result.is_ok() {
+                for pressed in newly_pressed.iter().rev() {
+                    if let Err(error) = x11.key_release(*pressed) {
+                        result = Err(error);
+                        break;
+                    }
+                    sessions.remove_key(&session_id, *pressed);
+                }
+                if result.is_ok() {
+                    result = x11.sync();
+                }
+            }
+            sessions.remove_button(&session_id, button);
+            for pressed in &newly_pressed {
+                sessions.remove_key(&session_id, *pressed);
+            }
+            result?;
+        }
+        if click_index + 1 < count {
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn method_move(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    let sessions = lock_sessions(shared);
+    shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    let x = req_i32(params, "x")?;
+    let y = req_i32(params, "y")?;
+    let mut x11 = lock_x11(shared);
+    x11.move_pointer(x, y)?;
+    x11.sync()?;
+    Ok(json!({"ok": true}))
+}
+
+fn method_drag(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
+    let from_x = req_i32(params, "fromX")?;
+    let from_y = req_i32(params, "fromY")?;
+    let to_x = req_i32(params, "toX")?;
+    let to_y = req_i32(params, "toY")?;
+    let button_name_arg = opt_string(params, "button")?.unwrap_or_else(|| "left".to_string());
+    let button = button_code(&button_name_arg).ok_or_else(|| {
+        invalid_args(format!(
+            "unknown mouse button '{button_name_arg}' (expected left, middle or right)"
+        ))
+    })?;
+    let steps = opt_u32(params, "steps")?.unwrap_or(10).clamp(1, 100);
+
+    {
+        let mut sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut x11 = lock_x11(shared);
+        x11.move_pointer(from_x, from_y)?;
+        x11.button_press(button)?;
+        x11.sync()?;
+        sessions.record_button_down(&session_id, button, button_name(button), Instant::now());
+    }
+
+    for step in 1..=steps {
+        thread::sleep(Duration::from_millis(15));
+        let fraction = step as f64 / steps as f64;
+        let current_x = if step == steps {
+            to_x
+        } else {
+            (from_x as f64 + (to_x as f64 - from_x as f64) * fraction).round() as i32
+        };
+        let current_y = if step == steps {
+            to_y
+        } else {
+            (from_y as f64 + (to_y as f64 - from_y as f64) * fraction).round() as i32
+        };
+        let mut sessions = lock_sessions(shared);
+        if let Err(error) = shared.ensure_lease(&sessions, &session_id, lease_token.as_deref()) {
+            sessions.remove_button(&session_id, button);
+            let mut x11 = lock_x11(shared);
+            let _ = x11.button_release(button);
+            let _ = x11.sync();
+            return Err(error);
+        }
+        let mut x11 = lock_x11(shared);
+        x11.move_pointer(current_x, current_y)?;
+        if step == steps {
+            x11.button_release(button)?;
+            sessions.remove_button(&session_id, button);
+        }
+        x11.sync()?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn wheel_clicks(delta: f64) -> u32 {
+    if delta == 0.0 || !delta.is_finite() {
+        return 0;
+    }
+    let magnitude = delta.abs();
+    let clicks = if magnitude >= 100.0 {
+        (magnitude / 100.0).round()
+    } else {
+        magnitude.round()
+    };
+    clicks.clamp(1.0, 20.0) as u32
+}
+
+fn method_scroll(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
+    let x = opt_i32(params, "x")?;
+    let y = opt_i32(params, "y")?;
+    if x.is_some() != y.is_some() {
+        return Err(invalid_args("parameters 'x' and 'y' must be provided together"));
+    }
+    let delta_y = req_f64(params, "deltaY")?;
+    let delta_x = opt_f64(params, "deltaX")?.unwrap_or(0.0);
+
+    if let (Some(x), Some(y)) = (x, y) {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut x11 = lock_x11(shared);
+        x11.move_pointer(x, y)?;
+        x11.sync()?;
+    }
+
+    let vertical_button = if delta_y > 0.0 { 5u8 } else { 4u8 };
+    let horizontal_button = if delta_x > 0.0 { 7u8 } else { 6u8 };
+    let vertical_clicks = wheel_clicks(delta_y);
+    let horizontal_clicks = wheel_clicks(delta_x);
+
+    for _ in 0..vertical_clicks {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut x11 = lock_x11(shared);
+        x11.button_tap(vertical_button)?;
+        x11.sync()?;
+    }
+    for _ in 0..horizontal_clicks {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut x11 = lock_x11(shared);
+        x11.button_tap(horizontal_button)?;
+        x11.sync()?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
+    let text = req_string(params, "text")?;
+    let method = opt_string(params, "method")?.unwrap_or_else(|| "auto".to_string());
+    if method != "auto" && method != "keyboard" && method != "clipboard" {
+        return Err(invalid_args(format!(
+            "unknown type_text method '{method}' (expected auto, keyboard or clipboard)"
+        )));
+    }
+
+    let characters: Vec<char> = text.chars().collect();
+    let use_clipboard = if method == "clipboard" {
+        true
+    } else if method == "auto" {
+        let x11 = lock_x11(shared);
+        characters.iter().any(|character| {
+            char_to_keysym(*character)
+                .and_then(|keysym| x11.lookup_keysym(keysym))
+                .is_none()
+        })
+    } else {
+        false
+    };
+
+    if use_clipboard {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut x11 = lock_x11(shared);
+        let previous = x11.clipboard_set(&text)?;
+        let (ctrl_code, _) = x11.lookup_keysym(KEYSYM_CONTROL_L).ok_or_else(|| {
+            DriverError::UnsupportedCapability("no keycode is mapped for Control_L".to_string())
+        })?;
+        let v_keysym = char_to_keysym('v').ok_or_else(|| {
+            DriverError::UnsupportedCapability("cannot map 'v' for clipboard paste".to_string())
+        })?;
+        let (v_code, _) = x11.lookup_keysym(v_keysym).ok_or_else(|| {
+            DriverError::UnsupportedCapability("no keycode is mapped for 'v'".to_string())
+        })?;
+        let ctrl_already_held = sessions.is_key_held(&session_id, ctrl_code);
+        if !ctrl_already_held {
+            x11.key_press(ctrl_code)?;
+        }
+        let paste_result = x11
+            .key_tap(v_code)
+            .and_then(|_| {
+                if !ctrl_already_held {
+                    x11.key_release(ctrl_code)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| x11.sync());
+        if let Err(error) = paste_result {
+            if !ctrl_already_held {
+                let _ = x11.key_release(ctrl_code);
+            }
+            return Err(error);
+        }
+        return Ok(json!({
+            "ok": true,
+            "method": "clipboard",
+            "usedClipboard": true,
+            "previousText": previous,
+            "writtenText": text
+        }));
+    }
+
+    for (index, character) in characters.iter().enumerate() {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let keysym = char_to_keysym(*character).ok_or_else(|| {
+            DriverError::UnsupportedCapability(format!(
+                "cannot type character U+{:04X}",
+                *character as u32
+            ))
+        })?;
+        let mut x11 = lock_x11(shared);
+        let Some((keycode, needs_shift)) = x11.lookup_keysym(keysym) else {
+            return Err(DriverError::UnsupportedCapability(format!(
+                "no keycode is mapped for character U+{:04X}",
+                *character as u32
+            )));
+        };
+        let shift_keycode = x11.shift_keycode();
+        let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
+        let press_shift = needs_shift && !shift_already_held;
+        if press_shift {
+            x11.key_press(shift_keycode)?;
+        }
+        let result = x11
+            .key_tap(keycode)
+            .and_then(|_| {
+                if press_shift {
+                    x11.key_release(shift_keycode)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| x11.sync());
+        if let Err(error) = result {
+            if press_shift {
+                let _ = x11.key_release(shift_keycode);
+            }
+            return Err(error);
+        }
+        drop(x11);
+        drop(sessions);
+        if index + 1 < characters.len() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(json!({"ok": true, "method": "keyboard", "usedClipboard": false}))
+}
+
+fn canonical_key_name(keysym: u32, fallback: &str) -> String {
+    match keysym {
+        KEYSYM_RETURN => "Return".to_string(),
+        KEYSYM_ESCAPE => "Escape".to_string(),
+        KEYSYM_TAB => "Tab".to_string(),
+        KEYSYM_BACKSPACE => "BackSpace".to_string(),
+        KEYSYM_DELETE => "Delete".to_string(),
+        KEYSYM_SPACE => "Space".to_string(),
+        KEYSYM_UP => "Up".to_string(),
+        KEYSYM_DOWN => "Down".to_string(),
+        KEYSYM_LEFT => "Left".to_string(),
+        KEYSYM_RIGHT => "Right".to_string(),
+        KEYSYM_HOME => "Home".to_string(),
+        KEYSYM_END => "End".to_string(),
+        KEYSYM_PAGE_UP => "Page_Up".to_string(),
+        KEYSYM_PAGE_DOWN => "Page_Down".to_string(),
+        KEYSYM_F1..=0xffc9 => format!("F{}", keysym - KEYSYM_F1 + 1),
+        KEYSYM_SHIFT_L => "Shift_L".to_string(),
+        KEYSYM_SHIFT_R => "Shift_R".to_string(),
+        KEYSYM_CONTROL_L => "Control_L".to_string(),
+        KEYSYM_CONTROL_R => "Control_R".to_string(),
+        KEYSYM_ALT_L => "Alt_L".to_string(),
+        KEYSYM_ALT_R => "Alt_R".to_string(),
+        KEYSYM_SUPER_L => "Super_L".to_string(),
+        KEYSYM_SUPER_R => "Super_R".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn method_key(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let lease_token = opt_string(params, "leaseToken")?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
+    let mut key_name = req_string(params, "key")?;
+    if key_name.is_empty() {
+        return Err(invalid_args("parameter 'key' must not be empty"));
+    }
+    let mut modifiers = opt_string_array(params, "modifiers")?.unwrap_or_default();
+    if key_name.chars().count() > 1 && key_name.contains('+') {
+        let parts: Vec<String> = key_name.split('+').map(|part| part.trim().to_string()).collect();
+        if parts.len() >= 2 && parts.iter().all(|part| !part.is_empty()) {
+            for modifier in &parts[..parts.len() - 1] {
+                modifiers.push(modifier.clone());
+            }
+            key_name = parts[parts.len() - 1].clone();
+        } else {
+            return Err(invalid_args(format!("invalid key combination '{key_name}'")));
+        }
+    }
+    let action = opt_string(params, "action")?.unwrap_or_else(|| "tap".to_string());
+    if action != "tap" && action != "down" && action != "up" {
+        return Err(invalid_args(format!(
+            "unknown key action '{action}' (expected tap, down or up)"
+        )));
+    }
+
+    let mut sessions = lock_sessions(shared);
+    shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    let mut x11 = lock_x11(shared);
+
+    let main_keysym = named_key_to_keysym(&key_name)
+        .ok_or_else(|| invalid_args(format!("unknown key name '{key_name}'")))?;
+    let main_name = canonical_key_name(main_keysym, &key_name);
+    let (main_keycode, main_needs_shift) = x11.lookup_keysym(main_keysym).ok_or_else(|| {
+        DriverError::UnsupportedCapability(format!(
+            "no keycode is mapped for key '{key_name}'"
+        ))
+    })?;
+
+    let mut modifier_specs: Vec<(u8, String)> = Vec::new();
+    for modifier in &modifiers {
+        let keysym = named_key_to_keysym(modifier)
+            .ok_or_else(|| invalid_args(format!("unknown modifier name '{modifier}'")))?;
+        let name = canonical_key_name(keysym, modifier);
+        let (keycode, _) = x11.lookup_keysym(keysym).ok_or_else(|| {
+            DriverError::UnsupportedCapability(format!(
+                "no keycode is mapped for modifier '{modifier}'"
+            ))
+        })?;
+        if !modifier_specs.iter().any(|(existing, _)| *existing == keycode) {
+            modifier_specs.push((keycode, name));
+        }
+    }
+    if main_needs_shift {
+        let shift_keycode = x11.shift_keycode();
+        if !modifier_specs.iter().any(|(code, _)| *code == shift_keycode)
+            && !sessions.is_key_held(&session_id, shift_keycode)
+        {
+            modifier_specs.push((shift_keycode, "Shift_L".to_string()));
+        }
+    }
+
+    match action.as_str() {
+        "tap" => {
+            let mut newly_pressed: Vec<u8> = Vec::new();
+            for (keycode, _) in &modifier_specs {
+                if !sessions.is_key_held(&session_id, *keycode) {
+                    if let Err(error) = x11.key_press(*keycode) {
+                        for pressed in newly_pressed.iter().rev() {
+                            let _ = x11.key_release(*pressed);
+                        }
+                        return Err(error);
+                    }
+                    newly_pressed.push(*keycode);
+                }
+            }
+            let press_result = x11.key_press(main_keycode);
+            let tap_result = press_result.and_then(|_| {
+                x11.key_release(main_keycode)?;
+                for pressed in newly_pressed.iter().rev() {
+                    x11.key_release(*pressed)?;
+                }
+                x11.sync()
+            });
+            if let Err(error) = tap_result {
+                let _ = x11.key_release(main_keycode);
+                for pressed in newly_pressed.iter().rev() {
+                    let _ = x11.key_release(*pressed);
+                }
+                return Err(error);
+            }
+        }
+        "down" => {
+            let mut newly_pressed: Vec<(u8, String)> = Vec::new();
+            for (keycode, name) in &modifier_specs {
+                if !sessions.is_key_held(&session_id, *keycode) {
+                    if let Err(error) = x11.key_press(*keycode) {
+                        for (pressed_code, _) in newly_pressed.iter().rev() {
+                            let _ = x11.key_release(*pressed_code);
+                            sessions.remove_key(&session_id, *pressed_code);
+                        }
+                        return Err(error);
+                    }
+                    sessions.record_key_down(
+                        &session_id,
+                        *keycode,
+                        name.clone(),
+                        Instant::now(),
+                    );
+                    newly_pressed.push((*keycode, name.clone()));
+                } else {
+                    sessions.record_key_down(
+                        &session_id,
+                        *keycode,
+                        name.clone(),
+                        Instant::now(),
+                    );
+                }
+            }
+            if !sessions.is_key_held(&session_id, main_keycode) {
+                if let Err(error) = x11.key_press(main_keycode) {
+                    for (pressed_code, _) in newly_pressed.iter().rev() {
+                        let _ = x11.key_release(*pressed_code);
+                        sessions.remove_key(&session_id, *pressed_code);
+                    }
+                    return Err(error);
+                }
+            }
+            sessions.record_key_down(
+                &session_id,
+                main_keycode,
+                main_name,
+                Instant::now(),
+            );
+            x11.sync()?;
+        }
+        "up" => {
+            x11.key_release(main_keycode)?;
+            sessions.remove_key(&session_id, main_keycode);
+            for (keycode, _) in modifier_specs.iter().rev() {
+                x11.key_release(*keycode)?;
+                sessions.remove_key(&session_id, *keycode);
+            }
+            x11.sync()?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn method_clipboard_get(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = req_session(params)?;
+    let mut x11 = lock_x11(shared);
+    let text = x11.clipboard_get();
+    Ok(json!({"text": text}))
+}
+
+fn method_clipboard_set(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let _session_id = req_session(params)?;
+    let text = req_string(params, "text")?;
+    let mut x11 = lock_x11(shared);
+    let previous = x11.clipboard_set(&text)?;
+    Ok(json!({"ok": true, "previousText": previous}))
+}
+
+fn method_clipboard_restore(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let _session_id = req_session(params)?;
+    let expected_current = req_string(params, "expectedCurrent")?;
+    let restore_text = opt_string(params, "restoreText")?.unwrap_or_default();
+    let mut x11 = lock_x11(shared);
+    let restored = x11.clipboard_restore(&expected_current, &restore_text)?;
+    Ok(json!({"restored": restored}))
+}
+
+fn method_release_input(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = opt_string(params, "sessionId")?;
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        match session_id.as_deref() {
+            Some(session_id) => vec![sessions.drain_session_input(session_id)],
+            None => sessions.drain_all_input(),
+        }
+    };
+    let (released_keys, released_buttons) = {
+        let mut x11 = lock_x11(shared);
+        perform_releases(&mut x11, &releases)
+    };
+    Ok(json!({
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons
+    }))
+}
+
+fn method_lease_set(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let lease_token = opt_string(params, "leaseToken")?;
+    let owner_session = opt_string(params, "ownerSessionId")?;
+    let locked = opt_bool(params, "locked", false)?;
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        sessions.set_lease(lease_token, owner_session, locked)
+    };
+    let (released_keys, released_buttons) = {
+        let mut x11 = lock_x11(shared);
+        perform_releases(&mut x11, &releases)
+    };
+    Ok(json!({
+        "ok": true,
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons
+    }))
+}
+
+fn method_lease_revoke(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let reason = opt_string(params, "reason")?;
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        sessions.lease_revoke(reason)
+    };
+    let (released_keys, released_buttons) = {
+        let mut x11 = lock_x11(shared);
+        perform_releases(&mut x11, &releases)
+    };
+    Ok(json!({
+        "ok": true,
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons
+    }))
+}
+
+fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    let session_id = req_session(params)?;
+    let pids = opt_i32_array(params, "pids")?.unwrap_or_default();
+    let pgids = opt_i32_array(params, "pgids")?.unwrap_or_default();
+    let window_ids = opt_window_id_array(params, "windowIds")?.unwrap_or_default();
+
+    let releases = {
+        let mut sessions = lock_sessions(shared);
+        let release = sessions.cleanup_session(&session_id);
+        if release.is_empty() {
+            Vec::new()
+        } else {
+            vec![release]
+        }
+    };
+    let (released_keys, released_buttons) = {
+        let mut x11 = lock_x11(shared);
+        perform_releases(&mut x11, &releases)
+    };
+
+    let matched = {
+        let mut x11 = lock_x11(shared);
+        let matched = x11.windows_for_session(&pids, &pgids, &window_ids)?;
+        for &window_id in &matched {
+            let _ = x11.send_delete_window(window_id);
+        }
+        matched
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let remaining = loop {
+        let remaining: Vec<u32> = {
+            let mut x11 = lock_x11(shared);
+            matched
+                .iter()
+                .copied()
+                .filter(|&window_id| x11.window_exists(window_id))
+                .collect()
+        };
+        if remaining.is_empty() || Instant::now() >= deadline {
+            break remaining;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let closed: Vec<u32> = matched
+        .iter()
+        .copied()
+        .filter(|window_id| !remaining.contains(window_id))
+        .collect();
+
+    Ok(json!({
+        "closedWindows": closed,
+        "remainingWindows": remaining,
+        "releasedKeys": released_keys,
+        "releasedButtons": released_buttons
+    }))
+}
+
+fn format_iso8601(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = duration.as_secs() as i64;
+    let millis = duration.subsec_millis();
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, millis
+    )
+}

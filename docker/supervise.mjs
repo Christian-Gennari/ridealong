@@ -21,10 +21,23 @@ const editJson = (file, change) => {
   }
 };
 
+export const CACHE_ENTRIES = ["Cache", "Code Cache", "GPUCache", "Crashpad", "ShaderCache"];
+
+// Remove only known browser cache folders. Cookies, logins and preferences stay.
+export const pruneProfileCache = (profile = process.env.RIDEALONG_PROFILE || "/profile") => {
+  if (!profile) return;
+  for (const base of [path.resolve(profile), path.join(path.resolve(profile), "Default")]) {
+    for (const name of CACHE_ENTRIES) {
+      try { fs.rmSync(path.join(base, name), { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+};
+
 export const prepareProfile = ({ profile = "/profile", files = process.env.RIDEALONG_FILES } = {}) => {
   // Any lock is stale: nothing else can be running Brave on this profile.
   for (const f of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) fs.rmSync(path.join(profile, f), { force: true });
   fs.mkdirSync(path.join(profile, "Default"), { recursive: true });
+  pruneProfileCache(profile);
   editJson(path.join(profile, "Default/Preferences"), (prefs) => {
     prefs.profile = { ...prefs.profile, exit_type: "Normal", exited_cleanly: true };
     // Always start on a new tab. Restored agent tabs would have no owner.
@@ -65,7 +78,10 @@ export const buildServices = (env = process.env) => {
   const profile = env.RIDEALONG_PROFILE || "/profile";
   const socket = env.RIDEALONG_X11_SOCKET || "/tmp/.X11-unix/X99";
   const lock = env.RIDEALONG_XLOCK || "/tmp/.X99-lock";
-  return [
+  const desktopEnabled = env.RIDEALONG_DESKTOP !== "0";
+  const desktopSock = env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock";
+  const dbusSock = "/tmp/ridealong/dbus.sock";
+  const services = [
     { name: "display", cmd: "Xvfb", args: [":99", "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-noreset", "-br"],
       before: () => { fs.rmSync(lock, { force: true }); fs.rmSync(socket, { force: true }); } },
     { name: "windows", dependsOn: ["display"], cmd: "matchbox-window-manager", args: ["-use_titlebar", "no"] },
@@ -83,6 +99,31 @@ export const buildServices = (env = process.env) => {
       "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
     ] },
   ];
+  if (desktopEnabled) {
+    services.push(
+      {
+        name: "dbus",
+        before: () => {
+          fs.mkdirSync(path.dirname(dbusSock), { recursive: true });
+          fs.rmSync(dbusSock, { force: true });
+        },
+        cmd: "dbus-daemon",
+        args: ["--session", "--nofork", "--nopidfile", `--address=unix:path=${dbusSock}`],
+      },
+      {
+        name: "desktop",
+        dependsOn: ["display"],
+        before: () => {
+          fs.mkdirSync(path.dirname(desktopSock), { recursive: true });
+          fs.rmSync(desktopSock, { force: true });
+        },
+        env: { DBUS_SESSION_BUS_ADDRESS: `unix:path=${dbusSock}` },
+        cmd: "ridealong-desktop",
+        args: ["serve", "--socket", desktopSock, "--display", ":99"],
+      },
+    );
+  }
+  return services;
 };
 
 export const killGroup = (child, signal) => {
@@ -270,6 +311,7 @@ export const createSupervisor = (options = {}) => {
   const fastRestartDelayMs = numeric(options.restartDelayMs ?? options.fastRestartDelayMs, 500);
   const slowRunThresholdMs = numeric(options.slowRunThresholdMs, 5000);
 
+  const desktopEnabled = env.RIDEALONG_DESKTOP !== "0";
   const serviceEnv = {
     ...env,
     RIDEALONG_RESOLUTION: resolution,
@@ -277,6 +319,12 @@ export const createSupervisor = (options = {}) => {
     RIDEALONG_PROFILE: profile,
     RIDEALONG_X11_SOCKET: socketPath,
     RIDEALONG_XLOCK: lockPath,
+    ...(desktopEnabled ? {
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/ridealong/dbus.sock",
+      GTK_MODULES: "gail:atk-bridge",
+      NO_AT_BRIDGE: "0",
+      RIDEALONG_DESKTOP_SOCK: "/tmp/ridealong/desktop.sock",
+    } : {}),
   };
   const serviceDefs = Array.isArray(options.services) ? options.services : buildServices(serviceEnv);
   if (!serviceDefs.length) throw new Error("createSupervisor requires at least one service");
@@ -545,8 +593,10 @@ export const createSupervisor = (options = {}) => {
       if (files) fs.writeFileSync(path.join(gtkDir, "bookmarks"), `file://${files} Shared files\n`);
     }
     try { pruneFiles(files); } catch (e) { log(`supervise: pruneFiles: ${e.message}`); }
+    try { pruneProfileCache(profile); } catch (e) { log(`supervise: pruneProfileCache: ${e.message}`); }
     pruneTimer = setInterval(() => {
       try { pruneFiles(files); } catch (e) { log(`supervise: pruneFiles: ${e.message}`); }
+      try { pruneProfileCache(profile); } catch (e) { log(`supervise: pruneProfileCache: ${e.message}`); }
     }, 86400000);
     pruneTimer.unref();
 

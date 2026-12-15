@@ -6,10 +6,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { createRequire } from "node:module";
+import WebSocket from "ws";
 
 const ece = createRequire(import.meta.url)("http_ece");
 
@@ -500,4 +502,132 @@ test("a tab that never closes hits the teardown deadline and records an incident
   assert.equal(health.sessions, 0);
   assert.equal(health.closingSessions, 0);
   assert.equal(health.cleanupIncidents, 1);
+});
+
+test("websockify filters RFB input while locked and forwards it in control mode", async (t) => {
+  const received = [];
+  const serverMessages = [];
+  let vncSocket = null;
+  let stage = 0;
+  const bytes = () => Buffer.concat(received);
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 300; i += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+  const vncServer = net.createServer((sock) => {
+    vncSocket = sock;
+    sock.on("error", () => {});
+    sock.write("RFB 003.008\n", "latin1");
+    sock.on("data", (chunk) => {
+      received.push(chunk);
+      const all = bytes();
+      if (stage === 0 && all.length >= 12) {
+        stage = 1;
+        sock.write(Buffer.from([1, 1]));
+      } else if (stage === 1 && all.length >= 13) {
+        stage = 2;
+        sock.write(Buffer.from([0, 0, 0, 0]));
+      } else if (stage === 2 && all.length >= 14) {
+        stage = 3;
+      }
+    });
+  });
+  await new Promise((resolve) => vncServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => { vncSocket?.destroy(); vncServer.close(); });
+  const vncPort = vncServer.address().port;
+  const viewer = api(await start(16301, { VNC_PORT: String(vncPort) }));
+  const ws = new WebSocket("ws://127.0.0.1:16301/websockify", "binary");
+  t.after(() => ws.terminate());
+  ws.on("error", () => {});
+  ws.on("message", (data) => serverMessages.push(Buffer.from(data)));
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  await waitFor(() => serverMessages.length >= 1, "server greeting");
+  ws.send(Buffer.from("RFB 003.008\n", "latin1"));
+  await waitFor(() => bytes().length >= 12, "client version");
+  await waitFor(() => serverMessages.length >= 2, "security types");
+  ws.send(Buffer.from([1]));
+  await waitFor(() => bytes().length >= 13, "security choice");
+  await waitFor(() => serverMessages.length >= 3, "security result");
+  ws.send(Buffer.from([1]));
+  await waitFor(() => bytes().length >= 14 && stage === 3, "client init");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const pointer = Buffer.from([5, 1, 0, 10, 0, 20]);
+  const key = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x61]);
+  ws.send(pointer);
+  ws.send(key);
+  let health;
+  for (let i = 0; i < 100; i += 1) {
+    health = await viewer.call("/api/health");
+    if (health.blockedInputCount === 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(health.blockedInputCount, 2);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(bytes().length, 14, "locked input never reaches the VNC server");
+  assert.equal((await viewer.call("/api/health")).blockedInputCount, 2);
+
+  await viewer.call("/api/mode", { mode: "control" });
+  ws.send(pointer);
+  await waitFor(() => bytes().length >= 14 + pointer.length, "unlocked pointer");
+  assert.deepEqual(bytes().subarray(14), pointer);
+  assert.equal((await viewer.call("/api/health")).blockedInputCount, 2);
+});
+
+test("control leases and revoke rotate the token and lock the gate", async () => {
+  const viewer = api(await start(16311));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, true);
+  assert.ok(gate.leaseToken.length > 20);
+  const leased = await viewer.call("/api/control/lease", { sessionId: id });
+  assert.deepEqual(leased, { status: 200, ok: true, leaseToken: gate.leaseToken, ownerSessionId: id, locked: false });
+
+  const revoke = await viewer.call("/api/control/revoke", { reason: "physical input" });
+  assert.equal(revoke.status, 200);
+  assert.equal(revoke.ok, true);
+  assert.notEqual(revoke.leaseToken, leased.leaseToken);
+  const afterRevoke = await viewer.view();
+  assert.equal(afterRevoke.mode, "control");
+  assert.equal(afterRevoke.activity[0].text, "Revoked control: physical input");
+  assert.deepEqual(await viewer.call("/api/control/lease", { sessionId: id }), { status: 409, ok: false, locked: true });
+
+  let settled = false;
+  const heldGate = viewer.call(`/api/gate?session=${id}`).then((res) => { settled = true; return res; });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(settled, false);
+  await viewer.call("/api/mode", { mode: "auto" });
+  const released = await heldGate;
+  assert.equal(released.go, true);
+  assert.equal(released.leaseToken, revoke.leaseToken);
+
+  const again = await viewer.call("/api/control/revoke", {});
+  assert.notEqual(again.leaseToken, revoke.leaseToken);
+  assert.equal((await viewer.view()).activity[0].text, "Took control");
+});
+
+test("desktop window focus is reported in viewer state and SSE events", async () => {
+  const viewer = api(await start(16321));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/activity", { session: id, text: "Working" });
+  await viewer.call("/api/follow", { id });
+  const response = await viewer.call("/api/session/focus", {
+    sessionId: id,
+    windowId: "0x2",
+    title: "  Gmail\n Inbox ",
+    wmClass: "Brave-browser",
+    pid: 1234,
+  });
+  assert.equal(response.status, 200);
+  const expected = { id: "0x2", title: "Gmail Inbox", wmClass: "Brave-browser", pid: 1234 };
+  const current = await viewer.view();
+  assert.deepEqual(current.activeWindow, expected);
+  assert.deepEqual(current.sessions.find((s) => s.id === id).activeWindow, expected);
 });

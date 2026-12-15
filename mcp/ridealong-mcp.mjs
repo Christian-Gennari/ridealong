@@ -13,6 +13,11 @@ import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { killProcessGroup, retryWithBackoff } from "../shared/session-runtime.mjs";
+import { createLedgerStore } from "../shared/ledger.mjs";
+import { DEFAULT_DESKTOP_SOCK, MUTATING_DESKTOP_TOOLS } from "../shared/desktop-protocol.mjs";
+import { createDesktopClient } from "../desktop/client.mjs";
+import { createDesktopSessionAdapter } from "../desktop/session-adapter.mjs";
+import { DESKTOP_TOOLS, createDesktopToolHandler, isDesktopTool } from "../desktop/tools.mjs";
 
 const argv = process.argv.slice(2);
 const split = argv.indexOf("--");
@@ -25,6 +30,7 @@ const AGENT = agentAt >= 0 && agentAt < split ? argv[agentAt + 1] : "Agent";
 const [cmd, ...cmdArgs] = argv.slice(split + 1);
 
 const PLAIN = process.env.RIDEALONG_PLAIN === "1";
+const DESKTOP_ENABLED = process.env.RIDEALONG_DESKTOP !== "0";
 const HANDOVER_MINUTES = Number(process.env.RIDEALONG_HANDOVER_MINUTES || 10);
 const IDLE_RELEASE_MINUTES = Number(process.env.RIDEALONG_IDLE_RELEASE_MIN ?? 120);
 // The longest one browser call may run. Playwright serves one call at a time, so a
@@ -77,7 +83,10 @@ const INSTRUCTIONS = "This is a real, logged-in browser shared with other agent 
   `Brave runs in a container and shares only ${FILES} with you: put files there to upload them, and find downloads there. ` +
   LOCALHOST +
   "Some sites need the human's approval before you click or type on them: your tool call waits for their answer. " +
-  "All sessions share one browser profile, so cookies and logins are shared: another session may already be signed in, and signing out signs out everyone.";
+  "All sessions share one browser profile, so cookies and logins are shared: another session may already be signed in, and signing out signs out everyone." +
+  (DESKTOP_ENABLED
+    ? " Native Linux desktop apps are available through the desktop_* tools alongside the browser_* tools for Brave."
+    : "");
 
 const HANDOVER_TOOL = {
   name: "browser_handover",
@@ -592,18 +601,65 @@ const LONG_POLL_MS = 30000;
 const QUEUE_CAP = 3; // a queued handover waits at most this many times its limit
 
 // Holds the agent while the human has control. No viewer means nobody to wait for.
+let desktopLeaseToken = null;
 const gate = async () => {
   const deadline = Date.now() + HANDOVER_MINUTES * 60000;
   while (Date.now() < deadline) {
     try {
       // Control holds only the session on screen, so the viewer needs to know which this is.
       const id = await (session ?? register());
-      if ((await viewer(`/api/gate${id ? `?session=${encodeURIComponent(id)}` : ""}`, { timeoutMs: LONG_POLL_MS })).go) return true;
+      const response = await viewer(`/api/gate${id ? `?session=${encodeURIComponent(id)}` : ""}`, { timeoutMs: LONG_POLL_MS });
+      if (typeof response?.leaseToken === "string" && response.leaseToken) desktopLeaseToken = response.leaseToken;
+      if (response?.go) return true;
     } catch {
       return true;
     }
   }
   return false;
+};
+
+// Desktop tools share this session and its cleanup, but never open a Brave tab.
+// The Unix-socket driver client connects lazily on the first desktop_* call.
+let desktopClient = null;
+let desktopAdapter = null;
+let desktopHandler = null;
+let desktopUsed = false;
+const ensureDesktop = () => {
+  if (desktopClient) return;
+  desktopClient = createDesktopClient({
+    socketPath: process.env.RIDEALONG_DESKTOP_SOCK || DEFAULT_DESKTOP_SOCK,
+  });
+  const ledger = createLedgerStore();
+  desktopAdapter = createDesktopSessionAdapter({
+    driver: desktopClient,
+    ledger,
+    sessionsRoot: process.env.RIDEALONG_SESSIONS_DIR || "/tmp/ridealong/sessions",
+  });
+  desktopHandler = createDesktopToolHandler({
+    driver: desktopClient,
+    adapter: desktopAdapter,
+    getLeaseToken: () => desktopLeaseToken,
+    onHandover: async ({ reason }) => {
+      const result = await ask(reason ?? "");
+      if (!result) return { handedOver: false, reason, message: "The viewer isn't running, so nobody can see this request. Ask in chat instead." };
+      if (result.timedOut) return { handedOver: false, timedOut: true, reason, message: `Nobody handed control back within ${HANDOVER_MINUTES} minutes. Ask in chat instead of retrying.` };
+      if (result.blocked) return { handedOver: false, blocked: true, reason, message: "The human said no. Ask them in chat how they want to go on." };
+      return { handedOver: true, reason, message: "The human handed control back. Take a new desktop_snapshot before continuing: the screen has probably changed." };
+    },
+  });
+};
+
+// The viewer can return the current control lease from /api/gate. Older viewers
+// do not, so ask the lease endpoint before sending mutating desktop input.
+const desktopLease = async () => {
+  if (desktopLeaseToken) return desktopLeaseToken;
+  try {
+    const id = await (session ?? register());
+    const response = await viewer("/api/control/lease", { body: { session: id }, timeoutMs: 1500 });
+    const token = response?.leaseToken ?? response?.token;
+    if (typeof token === "string" && token) desktopLeaseToken = token;
+  } catch { /* viewer without lease support */ }
+  return desktopLeaseToken;
 };
 
 const short = (s, n = 42) => {
@@ -637,6 +693,27 @@ const LABELS = {
 const QUIET = new Set(["browser_snapshot", "browser_take_screenshot", "browser_wait_for",
   "browser_tabs", "browser_evaluate", "browser_find"]);
 const POINTED = new Set(["browser_click", "browser_hover", "browser_type", "browser_select_option"]);
+
+const DESKTOP_LABELS = {
+  desktop_capabilities: () => "Checking the desktop",
+  desktop_snapshot: () => "Reading the desktop",
+  desktop_screenshot: () => "Reading the desktop",
+  desktop_click: () => "Clicking on the desktop",
+  desktop_double_click: () => "Double-clicking on the desktop",
+  desktop_right_click: () => "Right-clicking on the desktop",
+  desktop_move: () => "Moving the mouse",
+  desktop_drag: () => "Dragging",
+  desktop_scroll: () => "Scrolling",
+  desktop_type: () => "Typing on the desktop",
+  desktop_key: (a) => `Pressing ${short(a.key, 16)}`,
+  desktop_windows: () => "Listing desktop windows",
+  desktop_focus: () => "Focusing a window",
+  desktop_close_window: () => "Closing a window",
+  desktop_launch: (a) => `Opening ${short(a.app)}`,
+  desktop_clipboard: (a) => (a.action === "get" ? "Reading the clipboard" : "Setting the clipboard"),
+  desktop_wait: () => "Waiting",
+};
+const DESKTOP_QUIET = new Set(["desktop_screenshot", "desktop_snapshot", "desktop_wait"]);
 
 // Point at the element first, so the cursor arrives before the click does.
 const glideTo = async (args, text) => {
@@ -721,6 +798,11 @@ const release = async () => {
   resetTabState();
   if (hadTab || ids.length) await closeOwnTabs(ids);
   const ended = await id;
+  if (desktopUsed && ended && desktopAdapter) {
+    try { await desktopAdapter.cleanupDesktopSession(ended, { termMs: 1000 }); } catch { /* best effort */ }
+  }
+  desktopUsed = false;
+  desktopLeaseToken = null;
   if (ended) await viewer("/api/session/end", { body: { id: ended, tabs: ids, alreadyClosed: true }, timeoutMs: 4000 }).catch(() => {});
   await notifyInit("unregister", registeredId);
   if (hadTab) notice = `Ridealong closed your old tab after ${IDLE_RELEASE_MINUTES} idle minutes. ` +
@@ -786,7 +868,7 @@ const handleCall = async (msg) => {
   busy += 1;
   try {
     watchShared(msg, overlapped);
-    if (msg.params.name === "browser_handover") {
+    if (msg.params.name === "browser_handover" || msg.params.name === "desktop_handover") {
       await releasing;
       return await handleToolCall(msg);
     }
@@ -803,9 +885,51 @@ const handleCall = async (msg) => {
   }
 };
 
+const hostContent = (result) => {
+  if (!TRANSLATE || !result?.content) return result;
+  for (const part of result.content) {
+    if (part.type === "text") part.text = toHostText(part.text);
+  }
+  return result;
+};
+
+const desktopErrorText = (err) => {
+  const code = err?.code;
+  const message = err?.message || String(err);
+  if (code === "stale_ref") return `stale_ref: ${message}. Take a new desktop_snapshot and use a fresh ref.`;
+  if (code === "control_locked") return `control_locked: ${message}`;
+  return code ? `${code}: ${message}` : message;
+};
+
+const handleDesktopToolCall = async (msg, args) => {
+  const { name } = msg.params;
+  if (!DESKTOP_ENABLED) return replyError(msg, "Desktop tools are disabled in this session (RIDEALONG_DESKTOP=0).");
+  await register();
+  if (MUTATING_DESKTOP_TOOLS.has(name)) {
+    if (!(await gate())) {
+      return reply(msg, "The human still has control of the desktop. Ask them in chat before trying again.");
+    }
+    await desktopLease();
+  }
+  ensureDesktop();
+  if (name !== "desktop_handover") desktopUsed = true;
+  const text = DESKTOP_LABELS[name]?.(args);
+  if (text) await report(text, DESKTOP_QUIET.has(name));
+  const sid = sessionId;
+  const callArgs = sid ? { ...args, sessionId: args.sessionId ?? sid } : args;
+  const leaseToken = desktopLeaseToken;
+  try {
+    const result = await desktopHandler(name, callArgs, { sessionId: sid, leaseToken });
+    toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result: hostContent(result) }));
+  } catch (err) {
+    replyError(msg, desktopErrorText(err));
+  }
+};
+
 const handleToolCall = async (msg) => {
   const { name, arguments: args = {} } = msg.params;
 
+  if (isDesktopTool(name)) return handleDesktopToolCall(msg, args);
   await noteLostTab();
   if (name === "browser_handover") return handover(msg, args);
   // Playwright's own version drops the shared browser connection.
@@ -1076,6 +1200,11 @@ const prompt = (reason, extra, turnId) => {
 };
 
 const reply = (msg, text) => toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text }] } }));
+const replyError = (msg, text) => toClient(withNotice({
+  jsonrpc: "2.0",
+  id: msg.id,
+  result: { isError: true, content: [{ type: "text", text }] },
+}));
 
 // Puts a request in front of the human and waits for the answer. Null means the
 // viewer couldn't be reached; { timedOut } means nobody answered.
@@ -1154,10 +1283,14 @@ async function finish() {
   await closeOwnTabs(ids);
   let id = null;
   try { id = await idPromise; } catch { /* ignore */ }
+  if (desktopUsed && id && desktopAdapter) {
+    try { await desktopAdapter.cleanupDesktopSession(id, { termMs: 1000 }); } catch { /* best effort */ }
+  }
   if (id) {
     await viewer("/api/session/end", { body: { id, tabs: ids, alreadyClosed: true }, timeoutMs: 4000 }).catch(() => {});
   }
   await notifyInit("unregister");
+  try { desktopClient?.close(); } catch { /* already closed */ }
   try { child.stdin.end(); } catch { /* already closed */ }
   if (IS_WINDOWS) {
     try { child.kill(); } catch { /* already gone */ }
@@ -1216,7 +1349,10 @@ createInterface({ input: child.stdout }).on("line", (line) => {
   }
   // A late answer to one of our own calls, after it timed out. Clients don't know that id.
   if (String(msg.id).startsWith("ridealong:")) return;
-  if (listIds.delete(msg.id) && msg.result?.tools) msg.result.tools.push(HANDOVER_TOOL);
+  if (listIds.delete(msg.id) && msg.result?.tools) {
+    msg.result.tools.push(HANDOVER_TOOL);
+    if (DESKTOP_ENABLED) msg.result.tools.push(...DESKTOP_TOOLS);
+  }
   if (initIds.delete(msg.id) && msg.result) {
     msg.result.instructions = [msg.result.instructions, INSTRUCTIONS].filter(Boolean).join("\n\n");
   }

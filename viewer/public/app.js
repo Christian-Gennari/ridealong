@@ -501,11 +501,12 @@ const render = () => {
   const orb = $("avatar");
   orb.className = `orb${turn ? " turn" : working ? " live" : ""}`;
   orb.dataset.agent = mode === "control" && !turn ? "you" : base(turn ? turn.agent : working ? agent.name : "");
+  const activeWindowTitle = view.sessions?.find((x) => x.followed)?.activeWindow?.title?.trim() ?? "";
   if (turn) say("Your turn");
-  else if (mode === "control") say("You're driving", "", view.sessions?.length ? "Agents wait until you release control" : "");
+  else if (mode === "control") say("You're driving", activeWindowTitle, view.sessions?.length ? "Agents wait until you release control" : "");
   else if (view.elsewhere) say("Your tab", "idle", lastLine());
   else if (working) say(agent.name, "", phrase(agent.text));
-  else say("Standing by", "", lastLine());
+  else say("Standing by", activeWindowTitle, lastLine());
   renderTakeover(working, turn);
   renderTurn();
   announce();

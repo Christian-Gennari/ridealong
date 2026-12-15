@@ -1,11 +1,14 @@
 **
 !viewer/package.json
 !viewer/package-lock.json
-!viewer/server.mjs
+!viewer/*.mjs
 !viewer/public
 !mcp/package.json
 !mcp/package-lock.json
 !mcp/ridealong-mcp.mjs
+!desktop
+desktop/test
+!desktop/*.mjs
 !ridealong-cursor
 !docker
 !driver/Cargo.toml
