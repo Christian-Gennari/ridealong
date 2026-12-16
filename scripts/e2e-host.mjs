@@ -51,6 +51,7 @@ const childEnv = {
   RIDEALONG_RUNTIME_DIR: RUNTIME_DIR,
   RIDEALONG_FILES: FILES_DIR,
   RIDEALONG_SESSION_LOST_MS: envIn.RIDEALONG_SESSION_LOST_MS || "1500",
+  RIDEALONG_BEAT_MS: envIn.RIDEALONG_BEAT_MS || "500",
   RIDEALONG_E2E_RUN_ID: `${process.pid}-${Date.now()}`,
 };
 for (const key of [

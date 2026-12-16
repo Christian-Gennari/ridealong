@@ -1224,6 +1224,7 @@ const ensureDesktop = () => {
       sharedFiles: process.env.RIDEALONG_FILES,
       display: process.env.DISPLAY || "",
       dbusAddress: process.env.DBUS_SESSION_BUS_ADDRESS,
+      unsafeNoSystemd,
     });
   } else {
     desktopAdapter = createDesktopSessionAdapter({

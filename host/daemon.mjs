@@ -280,7 +280,14 @@ export function createHostDaemon(options = {}) {
   const spawnDriverChild = () => {
     if (driverInjected || options.spawnDriver === false || driverChild) return;
     try {
-      const child = spawn(desktopBin, ["serve", "--host-mode", "--socket", desktopSock], {
+      const driverArgs = [
+        "serve",
+        "--host-mode",
+        "--socket",
+        desktopSock,
+        ...(config.backend && config.backend !== "auto" ? ["--backend", config.backend] : []),
+      ];
+      const child = spawn(desktopBin, driverArgs, {
         env: {
           ...process.env,
           ...(options.driverEnv || {}),

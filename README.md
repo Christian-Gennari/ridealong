@@ -166,7 +166,7 @@ Every container is a complete lightweight computer: an XFCE desktop (panel, app 
 
 | Platform | Status & architecture guide |
 |---|---|
-| **Linux (Container & Host)** | Full support — X11 (XTest/XInput2/XShape) and Wayland portals (PipeWire/libei/layer-shell). See [`docs/host-linux.md`](docs/host-linux.md). |
+| **Linux (Container & Host)** | Full support — X11 (XTest/XInput2/XShape) and GNOME Wayland (Portal ScreenCast over PipeWire, Portal RemoteDesktop Notify input, optional GNOME Shell extension for overlay/presence). See [`docs/host-linux.md`](docs/host-linux.md) for limits and the headless test rig. |
 | **macOS** | Container mode via Docker Desktop; native host driver architecture (ScreenCaptureKit, AXUIElement, CoreGraphics, LaunchAgent) in [`docs/host-macos.md`](docs/host-macos.md). |
 | **Windows** | Container mode via Docker Desktop; native host driver architecture (WGC/DXGI, SendInput, UI Automation, Job Objects, UAC) in [`docs/host-windows.md`](docs/host-windows.md). |
 

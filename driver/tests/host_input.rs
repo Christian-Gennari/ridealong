@@ -25,8 +25,9 @@ mod panic;
 mod session;
 #[path = "../src/uinput.rs"]
 mod uinput;
-#[path = "../src/x11/raw_input.rs"]
-mod raw_input;
+#[path = "../src/x11/mod.rs"]
+mod x11;
+use x11::raw_input;
 #[path = "../src/wayland/mod.rs"]
 mod wayland;
 

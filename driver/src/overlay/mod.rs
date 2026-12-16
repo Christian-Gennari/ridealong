@@ -360,18 +360,96 @@ pub struct OverlayManager {
     backend: String,
     x11: Option<X11Overlay>,
     x11_error: Option<String>,
+    wayland: Option<wayland::WaylandOverlayPublisher>,
     presence: PresenceScene,
 }
 
 impl OverlayManager {
     pub fn new(display: impl Into<String>, backend: impl Into<String>) -> Self {
+        let backend = backend.into();
+        let wayland = if backend == "x11" {
+            None
+        } else {
+            Some(wayland::WaylandOverlayPublisher::new())
+        };
         Self {
             state: OverlayState::new(),
             display: display.into(),
-            backend: backend.into(),
+            backend,
             x11: None,
             x11_error: None,
+            wayland,
             presence: PresenceScene::empty(),
+        }
+    }
+
+    fn wayland_payload(&self) -> Value {
+        let hidden = self.state.is_capture_hidden();
+        let annotations: Vec<Value> = if hidden {
+            Vec::new()
+        } else {
+            self.state
+                .annotations_for_render()
+                .into_iter()
+                .filter_map(|annotation| serde_json::to_value(annotation).ok())
+                .collect()
+        };
+        let cursor = if hidden {
+            Value::Null
+        } else {
+            self.state
+                .cursor_for_render()
+                .and_then(|cursor| serde_json::to_value(cursor).ok())
+                .unwrap_or(Value::Null)
+        };
+        let status = if hidden {
+            Value::Null
+        } else {
+            self.state
+                .status_for_render()
+                .and_then(|status| serde_json::to_value(status).ok())
+                .unwrap_or(Value::Null)
+        };
+        let presence = if hidden {
+            json!({"visible": false})
+        } else {
+            let ripple = self.presence.ripple.as_ref().map(|ripple| {
+                json!({
+                    "x": ripple.x,
+                    "y": ripple.y,
+                    "progress": ripple.progress,
+                })
+            });
+            json!({
+                "visible": self.presence.visible,
+                "agent": self.presence.agent,
+                "label": self.presence.label,
+                "opacity": self.presence.opacity,
+                "ripple": ripple,
+            })
+        };
+        let bar = if hidden {
+            json!({"visible": false})
+        } else {
+            serde_json::to_value(self.state.bar()).unwrap_or_else(|_| json!({"visible": false}))
+        };
+        json!({
+            "generation": self.state.generation(),
+            "visible": !hidden && (self.state.visible() || self.presence.visible),
+            "captureHidden": hidden,
+            "annotations": annotations,
+            "cursor": cursor,
+            "status": status,
+            "presence": presence,
+            "bar": bar,
+            "backend": "wayland",
+        })
+    }
+
+    fn publish_wayland_state(&mut self) {
+        let payload = self.wayland_payload();
+        if let Some(publisher) = self.wayland.as_mut() {
+            publisher.publish(&payload);
         }
     }
 
@@ -563,6 +641,9 @@ impl OverlayManager {
                 self.x11_error = Some(error.message().to_string());
             }
         }
+        if self.backend != "x11" {
+            self.publish_wayland_state();
+        }
         CaptureGuard {
             manager: self,
             released: false,
@@ -572,6 +653,10 @@ impl OverlayManager {
     pub fn end_capture(&mut self) {
         self.state.end_capture();
         if self.state.is_capture_hidden() {
+            return;
+        }
+        if self.backend != "x11" {
+            self.publish_wayland_state();
             return;
         }
         if self.active() {
@@ -597,6 +682,7 @@ impl OverlayManager {
             overlay.destroy();
         }
         self.x11_error = None;
+        self.publish_wayland_state();
     }
 
     pub fn status_value(&self) -> Value {
@@ -660,14 +746,15 @@ impl OverlayManager {
     }
 
     fn sync_live_overlay(&mut self) -> Result<(), DriverError> {
+        if self.backend != "x11" {
+            self.publish_wayland_state();
+            return Ok(());
+        }
         if !self.active() {
             if let Some(mut overlay) = self.x11.take() {
                 overlay.destroy();
             }
             self.x11_error = None;
-            return Ok(());
-        }
-        if self.backend != "x11" {
             return Ok(());
         }
         if self.x11.is_none() {
