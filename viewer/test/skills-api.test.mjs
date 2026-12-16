@@ -55,7 +55,7 @@ before(async () => {
   fs.writeFileSync(path.join(stateDir, "memory", "prefs.md"), "# Preferences\n\nUse metric units.\n");
   const child = spawn(process.execPath, [SERVER], {
     env: {
-      PATH: process.env.PATH,
+      PATH: process.env.PATH, RIDEALONG_LEDGER_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-ledger-")),
       VIEWER_PORT: String(port),
       VNC_PORT: "1",
       CDP_PORT: "1",

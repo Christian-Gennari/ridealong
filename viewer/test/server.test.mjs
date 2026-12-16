@@ -20,7 +20,12 @@ const running = [];
 
 const start = async (port, env = {}) => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { PATH: process.env.PATH, VIEWER_PORT: String(port), VNC_PORT: "1", CDP_PORT: "1", ...env },
+    // A private ledger per server, so test sessions never land in the real /tmp/ridealong/ledger.
+    env: {
+      PATH: process.env.PATH, VIEWER_PORT: String(port), VNC_PORT: "1", CDP_PORT: "1",
+      RIDEALONG_LEDGER_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-ledger-")),
+      ...env,
+    },
     stdio: ["ignore", "pipe", "inherit"],
   });
   running.push(child);
