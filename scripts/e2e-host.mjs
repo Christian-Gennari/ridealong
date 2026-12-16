@@ -434,7 +434,7 @@ async function main() {
   const approval1 = approvals[0];
   check(
     "approval appears as viewer approve card scoped to the app",
-    approval1?.kind === "approve" && approval1?.app === "xfce4-terminal" && /pauses|approval/i.test(approval1?.reason || ""),
+    approval1?.kind === "approve" && approval1?.app === "xfce4-terminal" && /asks you first/i.test(approval1?.reason || ""),
     { kind: approval1?.kind, app: approval1?.app, actionClass: approval1?.actionClass, reason: approval1?.reason },
   );
   const slice1 = launch1.j?.slice || "";
