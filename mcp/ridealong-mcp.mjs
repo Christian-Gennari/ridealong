@@ -194,7 +194,7 @@ const INSTRUCTIONS = "This is a real, logged-in browser shared with other agent 
   "Some sites need the human's approval before you click or type on them: your tool call waits for their answer. " +
   "All sessions share one browser profile, so cookies and logins are shared: another session may already be signed in, and signing out signs out everyone." +
   (DESKTOP_ENABLED
-    ? " Native Linux desktop apps are available through the desktop_* tools alongside the browser_* tools for Brave."
+    ? " A full Linux desktop is available through the desktop_* tools alongside the browser_* tools for Brave. In the container it is XFCE: start xfce4-terminal, thunar, mousepad, ristretto or galculator with desktop_launch."
     : "");
 
 const HANDOVER_TOOL = {

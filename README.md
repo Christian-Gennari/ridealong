@@ -2,7 +2,7 @@
 
 <h1><img src="docs/images/mark.svg" width="32" align="absmiddle" alt=""> Ridealong</h1>
 
-<p><strong>A real browser and full desktop for any AI agent.<br>Plug it into anything that speaks MCP, ride along live, and take the wheel whenever you need to.</strong></p>
+<p><strong>Give your AI agents a whole computer.<br>A full Linux desktop and a signed-in browser that any MCP agent can drive, while you watch live and take over in one click.</strong></p>
 
 <p>
   <a href="#install">Install</a> &middot;
@@ -18,30 +18,31 @@
 
 ---
 
-Ridealong runs a real, logged-in Brave browser and a native Linux desktop (`Xvfb` + Rust `ridealong-desktop` driver) inside a hardened Docker container — or directly on your own desktop in opt-in host takeover mode. Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, Hermes, or any other MCP client can drive both web pages and native desktop apps while you watch live from any device, steer agents mid-task, and step in for 2FA, CAPTCHAs, or protected actions.
+Ridealong gives Claude Code, Codex, Cursor, Gemini CLI, Hermes or any other MCP client its own computer: a lightweight XFCE desktop with Brave, a terminal, a file manager, a text editor and any Linux app you add. It runs in a hardened Docker container, or it takes over your own Linux desktop in opt-in host mode. Agents see the screen, click, type and use apps like a person. You watch from any device, steer them mid-task, and take the wheel for 2FA, CAPTCHAs or anything sensitive. When a session ends, Ridealong closes every app, window and process the agent started.
 
-**Setup is one command** on Linux, macOS, or Windows with Docker. It takes about two minutes and connects your agents automatically:
+**Setup is one command** on Linux, macOS or Windows with Docker. It takes about two minutes and connects your agents automatically:
 
 ```bash
 npm install -g @christian-gennari/ridealong && ridealong up
 ```
 
-[![Claude filters flights on Kayak while Codex types a hotel search on Booking.com, each in its own window, then both need you and take turns](docs/images/demo.webp)](docs/demo.mp4)
+[![Claude reads a Wikipedia page in Brave, writes notes in Mousepad, saves them to the shared folder, points at the file in Thunar, and every app closes when the session ends](docs/images/demo.webp)](docs/demo.mp4)
 
-<sub>Real agent sessions on real sites through Ridealong. Steps are scripted, waits are cut, and the clip is sped up and zoomed in on the action. <a href="docs/demo.mp4">Watch the full-size video</a>.</sub>
-
-![Claude working on a real Grafana dashboard in its own window, with two more sessions running](docs/images/working.png)
+<sub>A real Claude session through Ridealong's MCP tools, filmed in the viewer. Waits are shortened and captions are added. <a href="docs/demo.mp4">Watch the full-size video</a>.</sub>
 
 ## Why Ridealong
 
-Agents get stuck wherever there is no API: internal dashboards, admin consoles, native desktop apps, and anything behind a login or 2FA. Headless browsers get blocked, lose sessions, and hide what the agent is doing. Ridealong gives your agents a persistent, signed-in browser and desktop — and gives you a live view with instant human takeover and guaranteed cleanup.
+Agents get stuck wherever there is no API: desktop apps, internal dashboards, admin consoles, and anything behind a login or 2FA. Headless browsers get blocked, lose their sessions, and hide what the agent is doing. Ridealong gives your agents a real computer that stays signed in, and gives you a live view with instant takeover and guaranteed cleanup.
 
-- **Real browser + full desktop** — Persistent Brave profile alongside a native Rust desktop driver (`desktop_*` tools, XShm/PipeWire capture with frame deltas, batched actions, window management, and AT-SPI2 accessibility) in a locked-down container or directly on your host.
-- **Live viewer & mid-task steering** — Watch every cursor move and overlay annotation from desktop or phone, redirect running agents mid-task (`ridealong_steer`), or speak with local push-to-talk voice and live captions.
-- **Human handover & Tutoring mode** — When an agent hits 2FA or a CAPTCHA, the viewer lights up with **Your turn** and queues requests cleanly. Flip any session into read-only **Tutoring mode** so the agent annotates your screen to guide you without touching input.
-- **Safe by default, friction-free in Docker** — The viewer stays locked while agents work, pauses immediately on takeover or **Stop** (or double-`Esc` on host), and reaps every session's tabs, windows, child processes, overlays, and clipboard changes on exit. Guardrail pauses default to **Off** in the sandboxed container and **Strict** on bare-metal host takeover.
-- **Plug and play** — Standard local MCP server. One command wires up your installed clients with no plugins, providers, or model lock-in.
-- **Parallel agents & local workflows** — Every MCP connection gets its own window, process group, and label. Reusable Markdown skills, scheduled routines, and memory notes live right beside your profile.
+- **A whole computer, not just a browser.** Agents get a full XFCE desktop with a persistent, signed-in Brave, XFCE Terminal, Thunar, Mousepad, Ristretto and Galculator. The Rust `ridealong-desktop` driver gives them fast screen capture, accessibility trees, keyboard and mouse input in any language, window management and batched actions.
+- **Or take over your own desktop.** `ridealong host` runs the same tools on your real Linux session (X11 or Wayland), with physical-input priority, a double-`Esc` panic stop and strict guardrails by default.
+- **Watch and steer live.** Follow every cursor move from a desktop or phone. Redirect a running agent with **Steer the agent** or push-to-talk voice, or put it in **Tutoring mode** so it draws boxes, arrows and steps on your screen instead of clicking.
+- **You stay in charge.** The viewer stays locked while agents work. **Your turn** handovers bring you in for 2FA and CAPTCHAs, **Stop** halts all agent input at once, and site rules make agents ask before they act on sensitive sites.
+- **Clean up after every session.** Each agent's apps, child processes, windows, tabs, overlays and clipboard changes are removed when it disconnects, even if the agent crashes or is killed.
+- **Many agents at once.** Every MCP connection gets its own label, browser window and process group, and agents cannot close or focus each other's windows.
+- **Plug and play.** It is a standard local MCP server. One command connects your installed clients, with no plugins, providers or model lock-in. Reusable skills, scheduled routines and memory notes live next to your profile.
+
+![Claude's desktop session in the viewer: Wikipedia in Brave, and Thunar showing the notes file it just saved, outlined by an on-screen annotation](docs/images/desktop.png)
 
 ## Install
 
@@ -111,7 +112,7 @@ Clients that support MCP elicitation (including Claude Code and Codex) also surf
 
 Activity, settings, guardrails, and skills all live in the collapsible sidebar in light or dark mode.
 
-![Ridealong in dark mode with the settings panel open, on a real Grafana page](docs/images/dark.png)
+![Ridealong in dark mode with the settings panel open, showing appearance, guardrail strictness and site rules](docs/images/dark.png)
 
 ## Guardrails and site rules
 
@@ -140,13 +141,13 @@ Under **Settings → Ask before acting on**, list domains where agents must get 
 
 ## Desktop apps and host takeover
 
-Ridealong is not limited to Brave. Every container ships with the native Rust `ridealong-desktop` driver so agents can launch, inspect, annotate, and drive Linux desktop applications right alongside the browser.
+Every container is a complete lightweight computer: an XFCE desktop (panel, app menu, window list) with Brave, XFCE Terminal, Thunar, Mousepad, Ristretto and Galculator, driven by the native Rust `ridealong-desktop` driver. Agents launch, read, click, type into and annotate any of these apps, and the same tools work on your own Linux desktop in host takeover mode. Set `RIDEALONG_DESKTOP_SHELL=minimal` in `~/.config/ridealong/config.env` for the older single-window shell.
 
 ### Container desktop vs. Host takeover
 
 | Capability | Container mode (default) | Linux Host takeover (`ridealong host`) |
 |---|---|---|
-| **Environment** | Isolated Docker container (`Xvfb` + Brave + Linux apps) | Your live Linux graphical session (X11 or Wayland) |
+| **Environment** | Isolated Docker container (`Xvfb` + XFCE desktop + Brave + Linux apps) | Your live Linux graphical session (X11 or Wayland) |
 | **MCP invocation** | `ridealong mcp` | `ridealong mcp --host` |
 | **Default strictness** | **Off** (sandboxed; switch anytime in UI) | **Strict** (starts in `watch` mode) |
 | **Human priority** | Viewer `Auto` / `Control` lock + **Stop** button | Physical input detection + **double-`Esc`** panic halt |
@@ -258,7 +259,7 @@ For JSON-configured clients such as **Cursor** or **Claude Desktop**:
   Viewer Server (:6086) ◄──► Web Viewer (noVNC + SSE + Steering + Voice + Guardrails)
 ```
 
-- **Inside the container:** `ridealong-desktop init` (Rust PID 1 subreaper) supervises `Xvfb`, a minimal window manager, Brave, `ridealong-desktop serve`, `x11vnc`, and the viewer server — automatically restarting crashed components and reaping orphaned session processes. Only the viewer port leaves the container; VNC, the desktop driver socket, and Brave's CDP port stay internal.
+- **Inside the container:** `ridealong-desktop init` (Rust PID 1 subreaper) supervises `Xvfb`, a lightweight XFCE desktop (`xfwm4`, `xfce4-panel`, `xfdesktop`; set `RIDEALONG_DESKTOP_SHELL=minimal` for the old matchbox shell), Brave, `ridealong-desktop serve`, `x11vnc`, and the viewer server — automatically restarting crashed components and reaping orphaned session processes. Only the viewer port leaves the container; VNC, the desktop driver socket, and Brave's CDP port stay internal.
 - **Persistent state:** Brave's profile, skills, routines, and memory live under `~/.ridealong-browser`, surviving container rebuilds and updates.
 
 ### Testing and contributing

@@ -206,6 +206,7 @@ const up = async (it, args, { refresh = false } = {}) => {
     files: c.RIDEALONG_FILES || path.join(it.home, `ridealong-files${it.suffix}`),
     token: c.RIDEALONG_TOKEN || "",
     image: c.RIDEALONG_IMAGE || "",
+    desktopShell: process.env.RIDEALONG_DESKTOP_SHELL || c.RIDEALONG_DESKTOP_SHELL || "xfce",
   };
   let build = false;
   // A named instance gets its own image tag, so building it never retags the
@@ -279,6 +280,7 @@ const up = async (it, args, { refresh = false } = {}) => {
     RIDEALONG_HTTPS_PORT: s.httpsPort,
     RIDEALONG_SERVED: c.RIDEALONG_SERVED || "0",
     RIDEALONG_RESOLUTION: s.resolution,
+    RIDEALONG_DESKTOP_SHELL: s.desktopShell,
     RIDEALONG_ALLOWED_HOSTS: s.allowedHosts,
     RIDEALONG_NOTIFY_URL: s.notify,
     RIDEALONG_PROFILE: s.profile,
