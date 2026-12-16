@@ -1,14 +1,14 @@
 {
   "name": "@christian-gennari/ridealong",
   "version": "1.0.0",
-  "description": "A real, logged-in Brave for your AI agents, in Docker, that you watch and take over from any device.",
+  "description": "Give your AI agents a whole computer: a full Linux desktop and a signed-in browser over MCP, that you watch and take over from any device.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Christian-Gennari/ridealong.git"
   },
   "homepage": "https://github.com/Christian-Gennari/ridealong#readme",
-  "keywords": ["mcp", "browser", "brave", "agents", "playwright", "docker"],
+  "keywords": ["mcp", "computer-use", "desktop", "browser", "brave", "agents", "playwright", "docker", "xfce"],
   "bin": {
     "ridealong": "ridealong"
   },
