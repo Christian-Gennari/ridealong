@@ -118,7 +118,7 @@
     const dx = x - from.x, dy = y - from.y, dist = Math.hypot(dx, dy);
     pill?.classList.toggle("flip", x > innerWidth - 300);
     if (dist < 2) return put(x, y);
-    const ms = Math.min(420, 140 + dist * 0.35);
+    const ms = Math.min(160, 120 + dist * 0.05);
     const cx = from.x + dx / 2 - dy * 0.12, cy = from.y + dy / 2 + dx * 0.12;
     const start = performance.now();
     const step = (now) => {

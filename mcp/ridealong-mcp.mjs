@@ -74,7 +74,7 @@ const IDLE_RELEASE_MINUTES = Number(process.env.RIDEALONG_IDLE_RELEASE_MIN ?? 12
 // call that never ends (code waiting on a frame that never answers) would hold every
 // later call, this session's and the user's interrupt included. 0 turns it off.
 const CALL_SECONDS = Number(process.env.RIDEALONG_CALL_SECONDS ?? 120);
-const GLIDE_MS = 450;
+const GLIDE_MS = 140;
 
 const parseUrlBase = (raw) => {
   const text = String(raw || "").trim();
@@ -290,12 +290,242 @@ const callChild = (params, timeoutMs, clientId) => new Promise((resolve, reject)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const envelope = (msg) => JSON.stringify({ ridealong: 1, agent: label, session: sessionId, viewer: VIEWER, ...msg });
 
-const overlay = (msg) => {
-  if (!child) return Promise.resolve();
-  return callChild({
+// One persistent browser-level CDP WebSocket for helper reads and cosmetic
+// messages. Playwright MCP pays its settle wait on every browser_run_code_unsafe
+// and browser_evaluate helper call; this socket answers in a millisecond. When
+// no WebSocket endpoint answers, callers fall back to the old child path.
+let cdpSocket = null;
+let cdpConnecting = null;
+let cdpFailUntil = 0;
+let cdpNextId = 0;
+const cdpPending = new Map();
+const cdpSessionByTarget = new Map();
+const cdpSessionById = new Map();
+const cdpAttachPending = new Map();
+
+const cdpRejectPending = (reason) => {
+  for (const [, p] of cdpPending) {
+    clearTimeout(p.timer);
+    p.reject(new Error(reason));
+  }
+  cdpPending.clear();
+};
+const cdpReset = (socket) => {
+  if (socket && cdpSocket && cdpSocket !== socket) return;
+  const old = cdpSocket;
+  cdpSocket = null;
+  cdpSessionByTarget.clear();
+  cdpSessionById.clear();
+  cdpAttachPending.clear();
+  cdpRejectPending("cdp closed");
+  if (old) {
+    old.onmessage = null;
+    old.onerror = null;
+    old.onclose = null;
+    try { old.close(); } catch { /* already closed */ }
+  }
+};
+const cdpOnMessage = (ev) => {
+  let msg;
+  try { msg = JSON.parse(ev.data); } catch { return; }
+  if (msg.id !== undefined) {
+    const p = cdpPending.get(msg.id);
+    if (!p) return;
+    cdpPending.delete(msg.id);
+    clearTimeout(p.timer);
+    if (msg.error) p.reject(new Error(msg.error.message || `cdp error ${msg.error.code}`));
+    else p.resolve(msg.result ?? {});
+    return;
+  }
+  if (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") {
+    const info = msg.params?.targetInfo;
+    if (msg.method === "Target.targetCreated" && info?.type === "page" && pwOrderReady && !pwOrder.includes(info.targetId)) pwOrder.push(info.targetId);
+    if (!info || info.type !== "page" || !info.openerId) return;
+    if (ownTargets.has(info.openerId) && !ownTargets.has(info.targetId)) ownTargets.add(info.targetId);
+    return;
+  }
+  if (msg.method === "Target.targetDestroyed") {
+    const id = msg.params?.targetId;
+    if (id) pwOrder = pwOrder.filter((targetId) => targetId !== id);
+    return;
+  }
+  if (msg.method === "Runtime.executionContextCreated") {
+    const rec = cdpSessionById.get(msg.sessionId);
+    const context = msg.params?.context;
+    if (!rec || !context) return;
+    rec.contexts.set(context.id, { id: context.id, name: context.name || "", auxData: context.auxData || {} });
+    return;
+  }
+  if (msg.method === "Runtime.executionContextDestroyed") {
+    const rec = cdpSessionById.get(msg.sessionId);
+    if (rec) rec.contexts.delete(msg.params?.executionContextId);
+    return;
+  }
+  if (msg.method === "Runtime.executionContextsCleared") {
+    const rec = cdpSessionById.get(msg.sessionId);
+    if (rec) rec.contexts.clear();
+    return;
+  }
+  if (msg.method === "Target.detachedFromTarget") {
+    const rec = cdpSessionById.get(msg.params?.sessionId);
+    if (!rec) return;
+    cdpSessionById.delete(rec.sessionId);
+    if (cdpSessionByTarget.get(rec.targetId) === rec) cdpSessionByTarget.delete(rec.targetId);
+  }
+};
+const cdpConnect = async (timeoutMs = 1000) => {
+  if (PLAIN || typeof WebSocket === "undefined") return null;
+  if (cdpSocket && cdpSocket.readyState === WebSocket.OPEN) return cdpSocket;
+  if (cdpConnecting) return cdpConnecting;
+  if (Date.now() < cdpFailUntil) return null;
+  const attempt = (async () => {
+    try {
+      const version = await (await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).json();
+      const { webSocketDebuggerUrl } = version ?? {};
+      if (!webSocketDebuggerUrl) throw new Error("no cdp websocket");
+      const socket = new WebSocket(webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { try { socket.close(); } catch { /* ignore */ } reject(new Error("cdp connect timeout")); }, timeoutMs);
+        timer.unref?.();
+        socket.onopen = () => { clearTimeout(timer); resolve(); };
+        socket.onerror = () => { clearTimeout(timer); reject(new Error("cdp connect error")); };
+      });
+      if (cdpSocket && cdpSocket !== socket) { try { socket.close(); } catch { /* ignore */ } return cdpSocket; }
+      cdpSocket = socket;
+      cdpFailUntil = 0;
+      socket.onmessage = (ev) => cdpOnMessage(ev);
+      const drop = () => { if (cdpSocket === socket) cdpReset(socket); };
+      socket.onerror = drop;
+      socket.onclose = drop;
+      try { socket.send(JSON.stringify({ id: ++cdpNextId, method: "Target.setDiscoverTargets", params: { discover: true } })); } catch { /* discovery stays best effort */ }
+      return socket;
+    } catch {
+      cdpFailUntil = Date.now() + 1000;
+      return null;
+    }
+  })();
+  cdpConnecting = attempt;
+  try { return await attempt; } finally { if (cdpConnecting === attempt) cdpConnecting = null; }
+};
+const cdpSend = async (method, params = {}, { sessionId, timeoutMs = 1000 } = {}) => {
+  const socket = await cdpConnect(timeoutMs);
+  if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("cdp unavailable");
+  return await new Promise((resolve, reject) => {
+    const id = ++cdpNextId;
+    const timer = setTimeout(() => { if (cdpPending.delete(id)) reject(new Error(`cdp ${method} timeout`)); }, timeoutMs);
+    timer.unref?.();
+    cdpPending.set(id, { resolve, reject, timer });
+    try {
+      socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    } catch (e) {
+      clearTimeout(timer);
+      cdpPending.delete(id);
+      reject(e);
+    }
+  });
+};
+const cdpTargets = async (timeoutMs = 800) => {
+  if (PLAIN) return null;
+  try {
+    const result = await cdpSend("Target.getTargets", {}, { timeoutMs });
+    if (!Array.isArray(result?.targetInfos)) return null;
+    return result.targetInfos
+      .filter((t) => t.type === "page")
+      .map((t) => ({ id: t.targetId, type: t.type, url: t.url ?? "", title: t.title ?? "", openerId: t.openerId }));
+  } catch {
+    return null;
+  }
+};
+const cdpAttach = async (targetId, timeoutMs = 800) => {
+  if (!targetId) throw new Error("no target");
+  const existing = cdpSessionByTarget.get(targetId);
+  if (existing) return existing;
+  const pending = cdpAttachPending.get(targetId);
+  if (pending) return await pending;
+  const attach = (async () => {
+    const { sessionId } = await cdpSend("Target.attachToTarget", { targetId, flatten: true }, { timeoutMs });
+    if (!sessionId) throw new Error("cdp attach failed");
+    const rec = { targetId, sessionId, contexts: new Map() };
+    cdpSessionByTarget.set(targetId, rec);
+    cdpSessionById.set(sessionId, rec);
+    try { await cdpSend("Runtime.enable", {}, { sessionId, timeoutMs }); } catch { /* main-world evaluation still works */ }
+    return rec;
+  })();
+  cdpAttachPending.set(targetId, attach);
+  try { return await attach; } finally { if (cdpAttachPending.get(targetId) === attach) cdpAttachPending.delete(targetId); }
+};
+const pickUtilityContext = (rec) => {
+  let fallback;
+  for (const context of rec.contexts.values()) {
+    if (typeof context.name !== "string" || !context.name.startsWith("__playwright_utility_world_")) continue;
+    if (context.auxData?.frameId === rec.targetId) return context.id;
+    if (fallback === undefined) fallback = context.id;
+  }
+  return fallback;
+};
+const waitForUtilityContext = async (rec, timeoutMs = 80) => {
+  let id = pickUtilityContext(rec);
+  if (id !== undefined) return id;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(5);
+    const now = cdpSessionByTarget.get(rec.targetId);
+    if (!now) return undefined;
+    id = pickUtilityContext(now);
+    if (id !== undefined) return id;
+  }
+  return undefined;
+};
+const cdpEval = async (targetId, expression, { utility = false, timeoutMs = 800, awaitPromise = false } = {}) => {
+  const rec = await cdpAttach(targetId, timeoutMs);
+  let contextId;
+  if (utility) {
+    contextId = await waitForUtilityContext(rec, Math.min(timeoutMs, 100));
+    if (contextId === undefined) throw new Error("no utility context");
+  }
+  try {
+    const result = await cdpSend("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise,
+      ...(contextId !== undefined ? { contextId } : {}),
+    }, { sessionId: rec.sessionId, timeoutMs });
+    if (result.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "cdp eval failed");
+    }
+    return result.result?.value;
+  } catch (e) {
+    if (cdpSessionByTarget.get(rec.targetId) === rec) cdpSessionByTarget.delete(rec.targetId);
+    if (cdpSessionById.get(rec.sessionId) === rec) cdpSessionById.delete(rec.sessionId);
+    throw e;
+  }
+};
+const ownOverlayTarget = () => (childCurrent && ownTargets.has(childCurrent) ? childCurrent
+  : myTarget && ownTargets.has(myTarget) ? myTarget : null);
+
+const overlay = async (msg) => {
+  if (PLAIN) return;
+  const target = ownOverlayTarget();
+  if (target) {
+    try {
+      await cdpEval(target, `window.postMessage(${envelope(msg)}, "*")`, { timeoutMs: 600 });
+      return;
+    } catch { /* fall back to the child below */ }
+  }
+  if (!child) return;
+  await callChild({
     name: "browser_evaluate",
     arguments: { function: `() => { window.postMessage(${envelope(msg)}, "*"); }` },
   }, 2000).catch(() => {});
+};
+// Status is cosmetic: with CDP it never blocks the call. Without CDP the old
+// child path keeps its awaited behaviour, so tests and fallback stay ordered.
+const overlayStatus = (msg) => {
+  if (cdpSocket && cdpSocket.readyState === WebSocket.OPEN) {
+    void overlay(msg);
+    return Promise.resolve();
+  }
+  return overlay(msg);
 };
 
 const viewerHeaders = () => ({
@@ -332,6 +562,15 @@ let tabReady = false;
 // shows. Playwright's "current" page can be any session's, so these ids decide.
 const ownTargets = new Set();
 let myTarget = null;
+// Playwright's current tab as last learned from its own answers (a CDP target id).
+// Playwright only changes it for this session's tab calls or when it closes; each
+// call checks the id still exists before trusting it.
+let childCurrent = null;
+// CDP target ids in Playwright's tab order, best known. Playwright appends new
+// tabs and removes closed ones; answers from Playwright carry the same order, so
+// they keep this list aligned even when browser target order differs.
+let pwOrder = [];
+let pwOrderReady = false;
 // The blank tab the wrapper opened for this session, until the agent uses it.
 let blankTarget = null;
 let lastText = "";
@@ -373,7 +612,18 @@ const announce = async () => {
   if (id && myTarget) await viewer("/api/session/target", { body: { id, target: myTarget } }).catch(() => {});
 };
 const idsIn = (r) => JSON.stringify(r?.result ?? "").match(/\b[0-9A-F]{32}\b/g) ?? [];
-const currentTarget = async () => idsIn(await callChild({ name: "browser_run_code_unsafe", arguments: { code: TARGET_CODE } }, 6000).catch(() => null))[0] ?? null;
+const childCurrentTarget = async () => idsIn(await callChild({ name: "browser_run_code_unsafe", arguments: { code: TARGET_CODE } }, 6000).catch(() => null))[0] ?? null;
+const currentTarget = async () => {
+  if (!PLAIN) {
+    const targets = await cdpTargets(800);
+    if (targets) {
+      if (childCurrent && targets.some((t) => t.id === childCurrent)) return childCurrent;
+      if (childCurrent) childCurrent = null;
+      return null;
+    }
+  }
+  return childCurrentTarget();
+};
 // With adopt, Playwright's current page is a tab we just opened. Without it, we
 // only announce a current page that is already ours.
 const shareTarget = async (adopt) => {
@@ -401,9 +651,148 @@ const ALL_TARGETS_CODE = `async (page) => {
   }));
 }`;
 const PAIR = /\b[0-9A-F]{32}(?::[0-9A-F]{32})?\b/g;
-const allTargets = async (timeout = 6000) => {
+const childAllTargets = async (timeout = 6000) => {
   const r = await callChild({ name: "browser_run_code_unsafe", arguments: { code: ALL_TARGETS_CODE } }, timeout).catch(() => null);
   return (JSON.stringify(r?.result ?? "").match(PAIR) ?? []).map((s) => { const [id, opener] = s.split(":"); return { id, opener }; });
+};
+// Reads the tab list of one Playwright answer: its lines in order and which
+// index it marked current.
+const tabListInfoFromAnswer = (answer) => {
+  let currentIndex = null;
+  let lines = [];
+  for (const part of answer?.result?.content ?? []) {
+    if (part.type !== "text") continue;
+    let inTabs = false;
+    let seen = [];
+    let idx = null;
+    for (const line of String(part.text ?? "").split("\n")) {
+      if (/^### /.test(line)) {
+        inTabs = line === "### Open tabs" || line === "### Result";
+        continue;
+      }
+      if (!inTabs) continue;
+      const m = line.match(/^- (\d+):( \(current\))? ?(.*)$/);
+      if (!m) continue;
+      seen.push({ index: Number(m[1]), current: Boolean(m[2]), rest: m[3] });
+      if (m[2]) idx = Number(m[1]);
+    }
+    if (seen.length) {
+      lines = seen;
+      currentIndex = idx;
+    }
+  }
+  return { currentIndex, lines, count: lines.length };
+};
+// Maps Playwright's ordered tab list to target ids by matching each tab's URL
+// (and title, current marker, last known position) against CDP target info.
+const mapTabLinesToTargets = (lines, targets) => {
+  const used = new Set();
+  const order = [];
+  for (const line of lines) {
+    let candidates = targets.filter((t) => !used.has(t.id) && line.rest.includes(`](${t.url})`));
+    if (candidates.length > 1) {
+      const byTitle = candidates.filter((t) => line.rest.startsWith(`[${t.title}]`));
+      if (byTitle.length) candidates = byTitle;
+    }
+    if (candidates.length > 1 && line.current && childCurrent) {
+      const here = candidates.find((t) => t.id === childCurrent);
+      if (here) candidates = [here];
+    }
+    if (candidates.length > 1 && pwOrderReady) {
+      const at = pwOrder[line.index];
+      const same = candidates.find((t) => t.id === at);
+      if (same) candidates = [same];
+    }
+    if (candidates.length !== 1) return null;
+    order.push(candidates[0].id);
+    used.add(candidates[0].id);
+  }
+  return order.length === targets.length ? order : null;
+};
+const syncOrderFromAnswer = async (answer, targets0) => {
+  const info = tabListInfoFromAnswer(answer);
+  if (!info.lines.length) return null;
+  const targets = targets0 ?? await cdpTargets(800);
+  if (!targets || info.lines.length !== targets.length) return null;
+  let order = mapTabLinesToTargets(info.lines, targets);
+  if (!order) {
+    // Duplicate URLs at startup: ask Playwright for the exact ordered ids once.
+    const child = await childAllTargets(3000).catch(() => []);
+    if (child.length === targets.length) order = child.map((p) => p.id);
+  }
+  if (!order) return null;
+  pwOrder = order;
+  pwOrderReady = true;
+  childCurrent = info.currentIndex !== null ? order[info.currentIndex] ?? null : null;
+  return order;
+};
+const syncCurrentFromAnswer = async (answer) => {
+  if (PLAIN) return null;
+  if (!tabListInfoFromAnswer(answer).lines.length) {
+    childCurrent = null;
+    return null;
+  }
+  const order = await syncOrderFromAnswer(answer);
+  if (!order) {
+    childCurrent = null;
+    return null;
+  }
+  return childCurrent;
+};
+// Every target in Playwright's tab order, with opener ids from CDP target info.
+const orderedTargets = (order, targets) => {
+  const byId = new Map(targets.map((t) => [t.id, t]));
+  const out = [];
+  const seen = new Set();
+  for (const id of order) {
+    const t = byId.get(id);
+    if (!t || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, opener: t.openerId });
+  }
+  for (const t of targets) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push({ id: t.id, opener: t.openerId });
+    if (pwOrderReady && !pwOrder.includes(t.id)) pwOrder.push(t.id);
+  }
+  return out;
+};
+const allTargets = async (timeout = 6000) => {
+  if (!PLAIN) {
+    const targets = await cdpTargets(Math.min(timeout, 800));
+    if (targets) {
+      if (!pwOrderReady) {
+        const answer = await callChild({ name: "browser_tabs", arguments: { action: "list" } }, 3000).catch(() => null);
+        await syncOrderFromAnswer(answer, targets);
+      }
+      if (pwOrderReady) {
+        const ids = new Set(targets.map((t) => t.id));
+        pwOrder = pwOrder.filter((id) => ids.has(id));
+        const known = new Set(pwOrder);
+        const fresh = targets.filter((t) => !known.has(t.id)).map((t) => t.id);
+        if (fresh.length === 1) pwOrder.push(fresh[0]);
+        else if (fresh.length > 1) {
+          // Several new targets: Playwright's answer tells their order.
+          const answer = await callChild({ name: "browser_tabs", arguments: { action: "list" } }, 3000).catch(() => null);
+          const synced = await syncOrderFromAnswer(answer, targets);
+          if (!synced && !pwOrderReady) return childAllTargets(timeout);
+        }
+        return orderedTargets(pwOrder, targets);
+      }
+    }
+  }
+  return childAllTargets(timeout);
+};
+// Updates pwOrder and childCurrent from an answer's tab list, returning the
+// ordered targets for rewriting it.
+const targetsFromAnswer = async (answer) => {
+  if (PLAIN) return null;
+  const targets = await cdpTargets(800);
+  if (!targets) return null;
+  const order = await syncOrderFromAnswer(answer, targets);
+  if (!order) return null;
+  return orderedTargets(order, targets);
 };
 
 // Pages that one of our pages opened (target=_blank, window.open) are ours too.
@@ -464,15 +853,23 @@ const hasTabList = (text) => /^### (Open tabs|Result)$/m.test(text) && /^- \d+:/
 const selectOwn = async (id, listWaitMs = 0) => {
   const listBy = Date.now() + listWaitMs;
   for (let tries = 0; tries < 5;) {
-    const at = (await allTargets()).findIndex((p) => p.id === id);
+    const viaCdp = !PLAIN ? await cdpTargets(800) : null;
+    const pagesNow = viaCdp ?? await allTargets();
+    const at = pagesNow.findIndex((p) => p.id === id);
     if (at < 0) {
       if (Date.now() >= listBy) return false;
       await sleep(50);
       continue;
     }
     tries += 1;
-    await callChild({ name: "browser_tabs", arguments: { action: "select", index: at } }, 3000).catch(() => {});
-    if ((await currentTarget()) === id) return true;
+    const answer = await callChild({ name: "browser_tabs", arguments: { action: "select", index: at } }, 3000).catch(() => null);
+    if (viaCdp) {
+      if ((await syncCurrentFromAnswer(answer)) === id) return true;
+      childCurrent = null;
+    } else if ((await currentTarget()) === id) {
+      return true;
+    }
+    if (Date.now() < listBy) { tries -= 1; await sleep(50); }
   }
   return false;
 };
@@ -500,57 +897,20 @@ const pinTab = async () => {
 };
 
 const pages = async () => {
+  if (!PLAIN) {
+    const targets = await cdpTargets(800);
+    if (targets) return targets;
+  }
   const res = await fetch(`${CDP}/json/list`, { signal: AbortSignal.timeout(1000) });
   return (await res.json()).filter((t) => t.type === "page");
 };
 
-// Best-effort continuous popup discovery: a lightweight browser-level CDP
-// subscription adopts pages opened by one of this session's targets before the
-// next heartbeat. It never blocks or fails a tool call.
-let popupSocket = null;
-let popupDiscoveryStarting = false;
-let popupMessageId = 0;
-const closePopupDiscovery = () => {
-  const socket = popupSocket;
-  popupSocket = null;
-  if (!socket) return;
-  socket.onopen = null;
-  socket.onmessage = null;
-  socket.onerror = null;
-  socket.onclose = null;
-  try { socket.close(); } catch { /* already closed */ }
-};
+// Best-effort continuous popup discovery: the persistent browser-level CDP socket
+// subscribes to target events and adopts pages opened by one of this session's
+// targets before the next heartbeat. It never blocks or fails a tool call.
 const ensurePopupDiscovery = () => {
-  if (PLAIN || popupSocket || popupDiscoveryStarting || !ownTargets.size || typeof WebSocket === "undefined") return;
-  popupDiscoveryStarting = true;
-  (async () => {
-    try {
-      const { webSocketDebuggerUrl } = await (await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(1000) })).json();
-      if (!webSocketDebuggerUrl || typeof WebSocket === "undefined" || popupSocket || !ownTargets.size) return;
-      const socket = new WebSocket(webSocketDebuggerUrl);
-      popupSocket = socket;
-      socket.onopen = () => {
-        try {
-          socket.send(JSON.stringify({ id: ++popupMessageId, method: "Target.setDiscoverTargets", params: { discover: true } }));
-        } catch { /* best effort */ }
-      };
-      socket.onmessage = (e) => {
-        let msg;
-        try { msg = JSON.parse(e.data); } catch { return; }
-        const info = msg.params?.targetInfo;
-        if (!info || info.type !== "page" || !info.openerId) return;
-        if (msg.method !== "Target.targetCreated" && msg.method !== "Target.targetInfoChanged") return;
-        if (ownTargets.has(info.openerId) && !ownTargets.has(info.targetId)) ownTargets.add(info.targetId);
-      };
-      socket.onerror = () => {
-        if (popupSocket === socket) popupSocket = null;
-        try { socket.close(); } catch { /* already closed */ }
-      };
-      socket.onclose = () => {
-        if (popupSocket === socket) popupSocket = null;
-      };
-    } catch { /* CDP WebSocket absent or unreachable: heartbeat and teardown still handle popups */ }
-  })().finally(() => { popupDiscoveryStarting = false; });
+  if (PLAIN || !ownTargets.size) return;
+  cdpConnect(1000).catch(() => {});
 };
 
 // Frees Playwright from a call that won't end by reloading the session's own tab
@@ -558,6 +918,13 @@ const ensurePopupDiscovery = () => {
 // page, so the call fails and Playwright serves the next one. Returns whether it worked.
 const reloadOwnTab = async () => {
   if (!myTarget || typeof WebSocket === "undefined") return false;
+  if (!PLAIN) {
+    try {
+      const rec = await cdpAttach(myTarget, 1000);
+      await cdpSend("Page.reload", {}, { sessionId: rec.sessionId, timeoutMs: 3000 });
+      return true;
+    } catch { /* fall back to a direct page socket below */ }
+  }
   let socket;
   try {
     const page = (await pages()).find((t) => t.id === myTarget);
@@ -582,39 +949,17 @@ const reloadOwnTab = async () => {
 // Null means it didn't work (no browser endpoint, no WebSocket): callers fall back
 // to Playwright's own new tab.
 const openWindow = async (url) => {
-  let socket;
   try {
-    const { webSocketDebuggerUrl } = await (await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(1000) })).json();
-    if (!webSocketDebuggerUrl || typeof WebSocket === "undefined") return null;
-    socket = new WebSocket(webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve;
-      socket.onerror = () => reject(new Error("cdp"));
-      setTimeout(() => reject(new Error("cdp")), 2000);
-    });
-    let n = 0;
-    const waiting = new Map();
-    socket.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      waiting.get(m.id)?.(m);
-    };
-    const send = (method, params) => new Promise((resolve, reject) => {
-      waiting.set(++n, resolve);
-      socket.send(JSON.stringify({ id: n, method, params }));
-      setTimeout(() => reject(new Error("cdp")), 3000);
-    });
     // New windows should be as big as the existing one, like Brave's own (no white edge).
     const bounds = {};
     const first = (await pages().catch(() => []))[0];
-    const known = first && (await send("Browser.getWindowForTarget", { targetId: first.id }).catch(() => null))?.result?.bounds;
+    const known = first && (await cdpSend("Browser.getWindowForTarget", { targetId: first.id }, { timeoutMs: 800 }).catch(() => null))?.bounds;
     if (known?.width && known?.height) Object.assign(bounds, { left: known.left, top: known.top, width: known.width, height: known.height });
     // background: don't pull the screen away from whoever the human is watching.
-    const made = await send("Target.createTarget", { url, newWindow: true, background: true, ...bounds });
-    return made.result?.targetId ?? null;
+    const made = await cdpSend("Target.createTarget", { url, newWindow: true, background: true, ...bounds }, { timeoutMs: 1500 });
+    return made?.targetId ?? null;
   } catch {
     return null;
-  } finally {
-    try { socket?.close(); } catch { /* already closed */ }
   }
 };
 
@@ -678,8 +1023,27 @@ const openedIds = async () => (await pages().catch(() => null))?.map((t) => t.id
 
 let ownTab = null;
 let settled = false;
+let childTabsReady = false;
+// browser_tabs select/create use Playwright's tab list without ensuring the
+// browser context first, so initialize it once while the browser only has the
+// tabs it already knew about. This also keeps Playwright's tab order and CDP's
+// target order aligned before we open our own window.
+const ensureChildTabs = async () => {
+  if (childTabsReady || PLAIN) return;
+  const socket = await cdpConnect(600);
+  if (!socket) return;
+  const answer = await callChild({ name: "browser_tabs", arguments: { action: "list" } }, 3000).catch(() => null);
+  if (!answer || answer.result?.isError) return;
+  childTabsReady = true;
+  await syncOrderFromAnswer(answer);
+  if (!pwOrderReady) {
+    const child = await childAllTargets(3000).catch(() => []);
+    if (child.length) { pwOrder = child.map((p) => p.id); pwOrderReady = true; }
+  }
+};
 const claimTab = () => (ownTab ??= register()
   .then(async () => {
+    await ensureChildTabs();
     const windowId = await openWindow("about:blank");
     if (windowId && await useOwnPage(windowId)) {
       ownTargets.add(windowId);
@@ -690,7 +1054,8 @@ const claimTab = () => (ownTab ??= register()
     // No window of its own: close the stray one and share Brave's window.
     if (windowId) await closeOwnTabs([windowId]);
     const before = await openedIds();
-    await callChild({ name: "browser_tabs", arguments: { action: "new" } });
+    const opened = await callChild({ name: "browser_tabs", arguments: { action: "new" } });
+    await syncCurrentFromAnswer(opened);
     tabReady = true;
     // Sessions that open tabs at the same moment can grab each other's blank tab.
     // There is one for everybody, so look again once the others have chosen.
@@ -706,6 +1071,7 @@ const claimTab = () => (ownTab ??= register()
 const resetTabState = () => {
   ownTargets.clear();
   myTarget = null;
+  childCurrent = null;
   blankTarget = null;
   ownTab = null;
   tabReady = false;
@@ -964,8 +1330,44 @@ const DESKTOP_QUIET = new Set([
 ]);
 const isMutatingDesktopTool = (name) => MUTATING_DESKTOP_TOOLS.has(name) || name === "desktop_actions";
 
-// Point at the element first, so the cursor arrives before the click does.
+// Point at the element first, so the cursor glides while the action runs.
 const glideTo = async (args, text) => {
+  const target = ownOverlayTarget();
+  if (!PLAIN && target && args.target) {
+    const socket = await cdpConnect(600);
+    if (socket) {
+      const want = String(args.target);
+      const msg = envelope({ cmd: "target", text });
+      const isRef = /^(f\d+)?e\d+$/.test(want);
+      const lookup = isRef
+        ? `(() => {
+            const want = ${JSON.stringify(want)};
+            let el = null;
+            for (const e of document.querySelectorAll("*")) {
+              const r = e._ariaRef;
+              if (r && r.ref === want) { el = e; break; }
+            }
+            if (!el) return null;
+            if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else el.scrollIntoView({ block: "nearest", inline: "nearest" });
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+          })()`
+        : `(() => {
+            const el = document.querySelector(${JSON.stringify(want)});
+            if (!el) return null;
+            if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else el.scrollIntoView({ block: "nearest", inline: "nearest" });
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+          })()`;
+      try {
+        const rect = await cdpEval(target, lookup, { utility: isRef, timeoutMs: 600 });
+        if (!rect || !Number.isFinite(rect.left)) return;
+        await cdpEval(target, `window.postMessage(${msg}, "*")`, { timeoutMs: 600 });
+      } catch { /* cosmetic: no glide is fine */ }
+      return;
+    }
+  }
+  // CDP unavailable: the old child path still moves the cursor, just slower.
   const fn = `(el) => {
     el.scrollIntoViewIfNeeded?.();
     const r = el.getBoundingClientRect();
@@ -1006,14 +1408,26 @@ const refusal = async (name) => {
     return `browser_run_code_unsafe is turned off for every site while any site rule exists. Rules are set for: ${rules.join(", ")}. Use the other browser tools.`;
   }
   if (!ACTING.has(name)) return null;
-  const answer = await callChild({ name: "browser_run_code_unsafe", arguments: { code: "async (page) => page.url()" } }, 3000).catch(() => null);
-  if (!answer) return "Couldn't check which site this tab is on, so this was refused. Try again.";
-  const url = JSON.stringify(answer.result ?? "").match(/https?:[^"\\\s]+/)?.[0];
+  let url = null;
+  let checked = false;
+  if (!PLAIN) {
+    const targets = await cdpTargets(800);
+    const here = targets?.find((t) => t.id === (childCurrent ?? myTarget));
+    if (here) {
+      checked = true;
+      url = String(here.url ?? "").match(/https?:[^"\\\s]+/)?.[0] ?? null;
+    }
+  }
+  if (!checked) {
+    const answer = await callChild({ name: "browser_run_code_unsafe", arguments: { code: "async (page) => page.url()" } }, 3000).catch(() => null);
+    if (!answer) return "Couldn't check which site this tab is on, so this was refused. Try again.";
+    url = JSON.stringify(answer.result ?? "").match(/https?:[^"\\\s]+/)?.[0] ?? null;
+  }
   if (!url) return null;
   const host = protectedHost(url);
   if (!host || (approved.get(host) ?? 0) > Date.now()) return null;
   if ((blocked.get(host) ?? 0) > Date.now()) return blockedText(host);
-  await overlay({ cmd: "status", text: `Asking to act on ${host}` });
+  await overlayStatus({ cmd: "status", text: `Asking to act on ${host}` });
   const result = await ask(`Wants to act on ${host}`, { kind: "approval", host });
   if (result?.done && !result.blocked) {
     approved.set(host, Date.now() + APPROVAL_MS);
@@ -1038,7 +1452,6 @@ const release = async () => {
   const registeredId = sessionId;
   clearInterval(beat);
   beat = null;
-  closePopupDiscovery();
   await syncPopups().catch(() => {});
   const ids = [...ownTargets];
   const hadTab = Boolean(ownTab);
@@ -1425,22 +1838,24 @@ const handleToolCall = async (msg) => {
   }
   await claimTab();
   await pinTab();
-  const refused = await refusal(name);
-  if (refused) return reply(msg, refused);
   const text = LABELS[name]?.(args);
   const params = { ...msg.params };
-  let onScreen = true;
+  const [refused, reported] = await Promise.all([
+    refusal(name),
+    text ? report(text, QUIET.has(name)) : Promise.resolve(true),
+    name === "browser_tabs" ? viewer("/api/session/tabs", { body: {} }).catch(() => {}) : null,
+  ]);
+  if (refused) return reply(msg, refused);
+  const onScreen = reported !== false;
   if (text) {
-    onScreen = await report(text, QUIET.has(name));
     if (POINTED.has(name) && args.target) await glideTo(args, text);
-    else await overlay({ cmd: "status", text });
+    else await overlayStatus({ cmd: "status", text });
   }
   // Key by key suits the window on screen. A hidden one may not get key events,
   // but fill works there.
   if (name === "browser_type" && args.slowly === undefined && onScreen && String(args.text ?? "").length <= 80) {
     params.arguments = { ...args, slowly: true };
   }
-  if (name === "browser_tabs") await viewer("/api/session/tabs", { body: {} }).catch(() => {});
   // The agent counts its own tabs only; Playwright counts every session's. Work out
   // which tab is meant here, then act on it by id: an index passed on to Playwright
   // could point at another session's tab after a window opens or closes elsewhere.
@@ -1526,8 +1941,16 @@ const handleToolCall = async (msg) => {
   // Show only this session's tabs, numbered from 0. This reads the tabs as the
   // answer saw them, so it comes before anything below moves or forgets our tabs.
   const filterTabs = async () => {
-    if (!ownTab || !answer.result?.content?.some((c) => c.type === "text" && hasTabList(c.text))) return;
-    const pagesNow = await allTargets();
+    const listed = ownTab && answer.result?.content?.some((c) => c.type === "text" && hasTabList(c.text));
+    if (!listed) {
+      if (name === "browser_tabs") childCurrent = null;
+      return;
+    }
+    let pagesNow = await targetsFromAnswer(answer);
+    if (!pagesNow) {
+      childCurrent = null;
+      pagesNow = await allTargets();
+    }
     adoptPopups(pagesNow);
     if (orphan) ownTargets.delete(orphan);
     for (const part of answer.result.content) {
@@ -1536,6 +1959,7 @@ const handleToolCall = async (msg) => {
   };
   if (name === "browser_tabs" && args.action === "new" && ownTab) {
     const before = blankTarget;
+    if (!windowed) await syncCurrentFromAnswer(answer);
     if (!windowed && !(await adoptNew(known, args.url))) resetTabState();
     if (!ownTab || !myTarget) return reply(msg, "Couldn't open your tab. Try again.");
     // The tab the wrapper opened up front is still empty: don't leave it behind.
@@ -1557,7 +1981,7 @@ const handleToolCall = async (msg) => {
   if (orphan) await closeOwnTabs([orphan]);
   // A navigation replaces the page that just heard from us, so introduce ourselves again.
   if (text && name === "browser_navigate") {
-    await overlay({ cmd: "status", text });
+    await overlayStatus({ cmd: "status", text });
     // A new tab's first load can pull it to the front, so ask for the screen back.
     if (!settled) { settled = true; await announce(); }
   }
@@ -1736,9 +2160,8 @@ const ask = async (reason, extra = {}) => {
 
 const handover = async (msg, { reason }) => {
   await claimTab();
-  const waiting = overlay({ cmd: "status", text: "Waiting for you" });
+  await overlayStatus({ cmd: "status", text: "Waiting for you" });
   const result = await ask(reason);
-  await waiting;
   if (!result) return reply(msg, "The viewer isn't running, so nobody can see this request. Ask in chat instead.");
   if (result.timedOut) return reply(msg, `Nobody handed control back within ${HANDOVER_MINUTES} minutes. Ask in chat instead of retrying.`);
   if (result.blocked) return reply(msg, "The human said no. Ask them in chat how they want to go on.");
@@ -1753,7 +2176,6 @@ async function finish() {
   finishing = true;
   clearInterval(beat);
   beat = null;
-  closePopupDiscovery();
   const idPromise = session;
   await syncPopups().catch(() => {});
   const ids = [...ownTargets];

@@ -54,29 +54,72 @@ const startBridge = async (env = {}, cwd, routes = {}, hooks = {}) => {
       send({});
     });
   });
-  // With env.FAKE_WINDOWS, the fake browser also takes Target.createTarget over a
+  // With env.FAKE_WINDOWS, the fake browser also takes browser-level CDP over a
   // WebSocket, like Brave's browser endpoint, and records what was asked.
   const created = [];
   const reloads = [];
+  const cdpCalls = [];
   if (env.FAKE_WINDOWS) {
     server.on("upgrade", (req, socket) => {
       const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+      socket.on("error", () => {});
       socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
       const reply = (o) => {
+        if (socket.destroyed) return;
         const data = Buffer.from(JSON.stringify(o));
-        const head = data.length < 126 ? [0x81, data.length] : [0x81, 126, data.length >> 8, data.length & 255];
+        let head;
+        if (data.length < 126) head = [0x81, data.length];
+        else if (data.length < 65536) head = [0x81, 126, data.length >> 8, data.length & 255];
+        else head = [0x81, 127, 0, 0, 0, 0, data.length >>> 24, (data.length >>> 16) & 255, (data.length >>> 8) & 255, data.length & 255];
         socket.write(Buffer.concat([Buffer.from(head), data]));
       };
-      socket.on("data", (buf) => {
-        if ((buf[0] & 0x0f) !== 1) return;
-        let len = buf[1] & 0x7f;
-        let at = 2;
-        if (len === 126) { len = buf.readUInt16BE(2); at = 4; }
-        const mask = buf.subarray(at, at + 4);
-        const text = Buffer.from(buf.subarray(at + 4, at + 4 + len).map((b, i) => b ^ mask[i % 4])).toString();
-        const { id, method, params } = JSON.parse(text);
+      const sessions = new Map();
+      let sessionN = 0;
+      let pending = Buffer.alloc(0);
+      // Like the fake Playwright child: other sessions change the browser right
+      // after a target list is read, so the index read is stale when used.
+      const takeRace = () => {
+        if (!env.FAKE_BROWSER || !fs.existsSync(`${env.FAKE_BROWSER}.race`)) return null;
+        const r = JSON.parse(fs.readFileSync(`${env.FAKE_BROWSER}.race`, "utf8"));
+        if (!r.times || (r.kind !== "insert" && r.kind !== "remove")) return null;
+        r.times -= 1;
+        fs.writeFileSync(`${env.FAKE_BROWSER}.race`, JSON.stringify(r));
+        return r.kind;
+      };
+      const onMessage = ({ id, method, params = {}, sessionId }) => {
+        cdpCalls.push(method);
+        if (method === "Target.getTargets") {
+          const targetInfos = env.FAKE_BROWSER
+            ? browser().pages.map((p) => ({ targetId: p.id, type: "page", url: p.url, openerId: p.opener }))
+            : [];
+          const raceKind = takeRace();
+          if (raceKind === "insert") edit((b) => { b.pages.unshift({ id: `ABCDEF0123456789ABCDEF01${(b.next++).toString(16).toUpperCase().padStart(8, "0")}`, url: `https://foreign.test/${b.next}` }); });
+          if (raceKind === "remove") edit((b) => { b.pages.splice(b.pages.findIndex((p) => p.url.startsWith("https://foreign.test/")), 1); });
+          return reply({ id, result: { targetInfos } });
+        }
+        if (method === "Target.setDiscoverTargets") return reply({ id, result: {} });
+        if (method === "Target.attachToTarget") {
+          const sid = `S${++sessionN}`;
+          sessions.set(sid, params.targetId);
+          reply({ id, result: { sessionId: sid } });
+          const frameId = params.targetId;
+          reply({ method: "Runtime.executionContextCreated", sessionId: sid, params: { context: { id: `${sid}:main`, name: "", auxData: { isDefault: true, type: "default", frameId } } } });
+          reply({ method: "Runtime.executionContextCreated", sessionId: sid, params: { context: { id: `${sid}:util`, name: "__playwright_utility_world_test", auxData: { isDefault: false, type: "isolated", frameId } } } });
+          return;
+        }
+        if (method === "Target.detachFromTarget") {
+          sessions.delete(params.sessionId);
+          return reply({ id, result: {} });
+        }
+        if (method === "Runtime.enable") return reply({ id, result: {} });
+        if (method === "Runtime.evaluate") {
+          const done = () => reply({ id, result: { result: { type: "undefined" } } });
+          if (env.FAKE_CDP_EVAL_DELAY) setTimeout(done, Number(env.FAKE_CDP_EVAL_DELAY));
+          else done();
+          return;
+        }
         if (method === "Page.reload") {
-          reloads.push(req.url.split("/").pop());
+          reloads.push(sessions.get(sessionId) ?? req.url.split("/").pop());
           fs.writeFileSync(`${env.FAKE_BROWSER}.reloaded`, "");
           return reply({ id, result: {} });
         }
@@ -91,6 +134,36 @@ const startBridge = async (env = {}, cwd, routes = {}, hooks = {}) => {
             setTimeout(add, 150);
           } else add();
           reply({ id, result: { targetId } });
+        }
+      };
+      socket.on("data", (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        for (;;) {
+          if (pending.length < 2) return;
+          const opcode = pending[0] & 0x0f;
+          const masked = (pending[1] & 0x80) !== 0;
+          let len = pending[1] & 0x7f;
+          let at = 2;
+          if (len === 126) {
+            if (pending.length < 4) return;
+            len = pending.readUInt16BE(2);
+            at = 4;
+          } else if (len === 127) {
+            if (pending.length < 10) return;
+            len = Number(pending.readBigUInt64BE(2));
+            at = 10;
+          }
+          const maskAt = at;
+          if (masked) at += 4;
+          if (pending.length < at + len) return;
+          const payload = pending.subarray(at, at + len);
+          const data = masked ? Buffer.from(payload.map((b, i) => b ^ pending[maskAt + (i % 4)])) : Buffer.from(payload);
+          pending = pending.subarray(at + len);
+          if (opcode === 1) {
+            try { onMessage(JSON.parse(data.toString())); } catch { /* ignore malformed */ }
+          } else if (opcode === 8) {
+            socket.end();
+          }
         }
       });
     });
@@ -126,7 +199,7 @@ const startBridge = async (env = {}, cwd, routes = {}, hooks = {}) => {
   const restartViewer = () => { known = new Set(); };
   const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
   const lastId = () => id;
-  return { call, request, notify, lastId, calls, seen, count, end, created, reloads, restartViewer, child };
+  return { call, request, notify, lastId, calls, seen, count, end, created, reloads, cdpCalls, restartViewer, child };
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -518,6 +591,54 @@ test("each session's tabs open in a window of their own", async () => {
   a.end();
   await sleep(400);
   assert.deepEqual(pages().map((p) => p.url).filter((u) => u.startsWith("https://")), ["https://b.test/1"]);
+});
+
+test("browser helpers use the persistent CDP socket, not child round trips", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-browser-"));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const FAKE_BROWSER = path.join(dir, "browser.json");
+  fs.writeFileSync(FAKE_BROWSER, JSON.stringify({ pages: [{ id: TARGET, url: "about:blank" }], next: 1 }));
+  const bridge = await startBridge({ FAKE_BROWSER, FAKE_WINDOWS: "1" });
+  await bridge.call("browser_navigate", { url: "https://a.test/1" });
+  await bridge.call("browser_snapshot");
+  await bridge.call("browser_click", { element: "Go", target: "e1" });
+  await bridge.call("browser_tabs", { action: "list" });
+  const helpers = bridge.calls.filter((c) => c.call === "browser_run_code_unsafe" || c.call === "browser_evaluate");
+  assert.deepEqual(helpers, [], "helpers must not go through the child");
+  assert.ok(bridge.cdpCalls.includes("Target.getTargets"));
+  assert.ok(bridge.cdpCalls.includes("Target.attachToTarget"));
+  assert.ok(bridge.cdpCalls.includes("Runtime.evaluate"));
+});
+
+test("CDP tab lists adopt popups and keep their own numbering", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-browser-"));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const FAKE_BROWSER = path.join(dir, "browser.json");
+  fs.writeFileSync(FAKE_BROWSER, JSON.stringify({ pages: [{ id: TARGET, url: "about:blank" }], next: 1 }));
+  const bridge = await startBridge({ FAKE_BROWSER, FAKE_WINDOWS: "1" });
+  await bridge.call("browser_navigate", { url: "https://a.test/1" });
+  const clicked = await bridge.call("browser_click", { element: "link", popup: "https://a.test/popup" });
+  assert.deepEqual(listed(clicked).map((l) => l.replace(" (current)", "")), [
+    "- 0: [](https://a.test/1)",
+    "- 1: [](https://a.test/popup)",
+  ]);
+  const closed = await bridge.call("browser_tabs", { action: "close", index: 1 });
+  assert.deepEqual(listed(closed), ["- 0: (current) [](https://a.test/1)"]);
+  assert.ok(!JSON.parse(fs.readFileSync(FAKE_BROWSER, "utf8")).pages.some((p) => p.url === "https://a.test/popup"));
+});
+
+test("overlay status is fire-and-forget over CDP", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-browser-"));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const FAKE_BROWSER = path.join(dir, "browser.json");
+  fs.writeFileSync(FAKE_BROWSER, JSON.stringify({ pages: [{ id: TARGET, url: "about:blank" }], next: 1 }));
+  const bridge = await startBridge({ FAKE_BROWSER, FAKE_WINDOWS: "1", FAKE_CDP_EVAL_DELAY: "600" });
+  await bridge.call("browser_navigate", { url: "https://a.test/1" });
+  const started = Date.now();
+  const answer = await bridge.call("browser_snapshot");
+  assert.deepEqual(texts(answer), ["did browser_snapshot"]);
+  assert.ok(Date.now() - started < 400, "the snapshot did not wait for the overlay message");
+  await sleep(700);
 });
 
 test("typing goes key by key on screen and by fill when the session is in the background", async () => {
