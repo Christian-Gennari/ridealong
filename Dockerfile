@@ -51,7 +51,7 @@ RUN STAMP=$(date +%s) \
 
 ARG VERSION=dev
 ARG BUILT=0
-ENV RIDEALONG_VERSION=$VERSION RIDEALONG_BUILT=$BUILT HOME=/tmp/home DISPLAY=:99 RIDEALONG_INIT_SOCK=/tmp/ridealong/init.sock RIDEALONG_DESKTOP_SOCK=/tmp/ridealong/desktop.sock DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/ridealong/dbus.sock
+ENV LANG=C.UTF-8 RIDEALONG_VERSION=$VERSION RIDEALONG_BUILT=$BUILT HOME=/tmp/home DISPLAY=:99 RIDEALONG_INIT_SOCK=/tmp/ridealong/init.sock RIDEALONG_DESKTOP_SOCK=/tmp/ridealong/desktop.sock DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/ridealong/dbus.sock
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
   CMD curl -fsS -m 4 http://127.0.0.1:9222/json/version >/dev/null && curl -fsS -m 4 "http://127.0.0.1:${VIEWER_PORT:-6086}/api/health" >/dev/null
 ENTRYPOINT ["/usr/local/bin/ridealong-desktop", "init", "--registry-sock", "/tmp/ridealong/init.sock", "--"]

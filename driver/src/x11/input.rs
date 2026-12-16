@@ -110,66 +110,86 @@ impl X11Backend {
     }
 
     pub fn has_spare_keycode(&self) -> bool {
-        self.spare_keycode.is_some()
+        !self.spare_keycodes.is_empty()
     }
 
-    fn change_spare_keycode_mapping(&mut self, keysyms: &[u32]) -> Result<(), DriverError> {
-        let keycode = self.spare_keycode.ok_or_else(|| {
-            DriverError::UnsupportedCapability(
-                "no spare keycode is available for remapping".to_string(),
-            )
-        })?;
+    pub fn free_spare_keycode_count(&self) -> usize {
+        self.spare_keycodes
+            .iter()
+            .filter(|keycode| !self.active_remaps.values().any(|active| active == *keycode))
+            .count()
+    }
+
+    pub fn has_free_spare_keycode(&self) -> bool {
+        self.free_spare_keycode_count() > 0
+    }
+
+    pub fn remapped_keycode(&self, keysym: u32) -> Option<u8> {
+        self.active_remaps.get(&keysym).copied()
+    }
+
+    pub fn has_active_remaps(&self) -> bool {
+        !self.active_remaps.is_empty()
+    }
+
+    fn write_keycode_keysym(
+        &mut self,
+        keycode: u8,
+        keysym: Option<u32>,
+    ) -> Result<(), DriverError> {
         let keysyms_per_keycode = self.keysyms_per_keycode.max(1);
+        let mut keysyms = vec![0u32; keysyms_per_keycode as usize];
+        if let Some(keysym) = keysym {
+            keysyms[0] = keysym;
+        }
         self.conn
-            .change_keyboard_mapping(1, keycode, keysyms_per_keycode, keysyms)
+            .change_keyboard_mapping(1, keycode, keysyms_per_keycode, &keysyms)
             .map_err(|error| connection_error("change keyboard mapping", error))?
             .check()
             .map_err(|error| super::reply_error("change keyboard mapping", error))?;
-        self.sync()
+        Ok(())
     }
 
-    fn set_spare_keysym(&mut self, keysym: u32) -> Result<(), DriverError> {
-        let mut keysyms = vec![0u32; self.keysyms_per_keycode.max(1) as usize];
-        keysyms[0] = keysym;
-        self.change_spare_keycode_mapping(&keysyms)
+    pub fn assign_spare_keysyms(
+        &mut self,
+        needed_keysyms: &[u32],
+    ) -> Result<Vec<(u32, u8)>, DriverError> {
+        let active: Vec<(u32, u8)> = self
+            .active_remaps
+            .iter()
+            .map(|(keysym, keycode)| (*keysym, *keycode))
+            .collect();
+        let assignments = plan_spare_assignments(needed_keysyms, &self.spare_keycodes, &active);
+        if assignments.is_empty() {
+            return Ok(assignments);
+        }
+        for &(keysym, keycode) in &assignments {
+            self.active_remaps.insert(keysym, keycode);
+            self.write_keycode_keysym(keycode, Some(keysym))?;
+        }
+        self.sync()?;
+        Ok(assignments)
     }
 
-    fn restore_spare_keycode_mapping(&mut self) -> Result<(), DriverError> {
-        if self.spare_keycode.is_none() {
+    pub fn restore_remapped_keycodes(&mut self) -> Result<(), DriverError> {
+        if self.active_remaps.is_empty() {
             return Ok(());
         }
-        let keysyms_per_keycode = self.keysyms_per_keycode.max(1) as usize;
-        let mut keysyms = vec![0u32; keysyms_per_keycode];
-        let copy_len = self.spare_original_keysyms.len().min(keysyms_per_keycode);
-        keysyms[..copy_len].copy_from_slice(&self.spare_original_keysyms[..copy_len]);
-        self.change_spare_keycode_mapping(&keysyms)
-    }
-
-    pub fn tap_with_remapped_spare(&mut self, keysym: u32) -> Result<(), DriverError> {
-        if self.spare_keycode.is_none() {
-            return Err(DriverError::UnsupportedCapability(
-                "no spare keycode is available for remapping".to_string(),
-            ));
-        }
-        let tap_result = self.set_spare_keysym(keysym).and_then(|_| {
-            let keycode = self
-                .spare_keycode
-                .ok_or_else(|| {
-                    DriverError::UnsupportedCapability(
-                        "no spare keycode is available for remapping".to_string(),
-                    )
-                })?;
-            self.key_tap(keycode)?;
-            self.sync()
-        });
-        let restore_result = self.restore_spare_keycode_mapping();
-        match tap_result {
-            Ok(()) => restore_result,
-            Err(error) => {
-                let _ = restore_result;
-                Err(error)
+        let keycodes: Vec<u8> = self.active_remaps.values().copied().collect();
+        self.active_remaps.clear();
+        let mut first_error = None;
+        for keycode in keycodes {
+            if let Err(error) = self.write_keycode_keysym(keycode, None) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
+        let sync_result = self.sync();
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        sync_result
     }
 }
 
@@ -222,19 +242,49 @@ pub fn char_needs_shift_when_remapped(character: char) -> bool {
     char_to_keysym(character).is_some() && character.is_uppercase()
 }
 
-/// Pick a spare keycode: the highest keycode in `min_keycode..=max_keycode`
-/// that has no keysyms. A keycode with any keysym is considered used.
-pub fn select_spare_keycode(
+/// Collect all spare keycodes in `min_keycode..=max_keycode`: keycodes with no
+/// keysyms at all.
+pub fn select_spare_keycodes(
     min_keycode: u8,
     max_keycode: u8,
     used_keycodes: &[u8],
-) -> Option<u8> {
+) -> Vec<u8> {
     if min_keycode > max_keycode {
-        return None;
+        return Vec::new();
     }
     (min_keycode..=max_keycode)
         .rev()
-        .find(|keycode| !used_keycodes.contains(keycode))
+        .filter(|keycode| !used_keycodes.contains(keycode))
+        .collect()
+}
+
+/// Assign distinct needed keysyms to free keycodes from a spare pool. Keysyms
+/// that are already mapped remain on their existing keycode. When the pool is
+/// exhausted, only the prefix that fits is returned; the caller restores and
+/// reuses the pool for the remaining keysyms.
+pub fn plan_spare_assignments(
+    needed_keysyms: &[u32],
+    spare_keycodes: &[u8],
+    active: &[(u32, u8)],
+) -> Vec<(u32, u8)> {
+    let mut assigned_keysyms: Vec<u32> = active.iter().map(|(keysym, _)| *keysym).collect();
+    let mut used_keycodes: Vec<u8> = active.iter().map(|(_, keycode)| *keycode).collect();
+    let mut assignments = Vec::new();
+    for &keysym in needed_keysyms {
+        if assigned_keysyms.contains(&keysym) {
+            continue;
+        }
+        let Some(&keycode) = spare_keycodes
+            .iter()
+            .find(|keycode| !used_keycodes.contains(keycode))
+        else {
+            break;
+        };
+        used_keycodes.push(keycode);
+        assigned_keysyms.push(keysym);
+        assignments.push((keysym, keycode));
+    }
+    assignments
 }
 
 pub fn named_key_to_keysym(name: &str) -> Option<u32> {
@@ -302,12 +352,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_spare_keycode_picks_highest_unused_keycode() {
-        assert_eq!(select_spare_keycode(8, 255, &[]), Some(255));
-        assert_eq!(select_spare_keycode(8, 255, &[255, 254]), Some(253));
-        assert_eq!(select_spare_keycode(8, 12, &[9, 10, 11]), Some(12));
-        assert_eq!(select_spare_keycode(8, 12, &[8, 9, 10, 11, 12]), None);
-        assert_eq!(select_spare_keycode(12, 8, &[]), None);
+    fn select_spare_keycodes_returns_all_unused_keycodes() {
+        assert_eq!(select_spare_keycodes(8, 12, &[]), vec![12, 11, 10, 9, 8]);
+        assert_eq!(select_spare_keycodes(8, 12, &[8, 10, 12]), vec![11, 9]);
+        assert_eq!(select_spare_keycodes(8, 12, &[8, 9, 10, 11, 12]), Vec::<u8>::new());
+        assert_eq!(select_spare_keycodes(12, 8, &[]), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn plan_spare_assignments_uses_distinct_free_keycodes_and_reuses_after_restore() {
+        assert_eq!(
+            plan_spare_assignments(&[0x00c5, 0x00c4, 0x00d6], &[248, 8], &[]),
+            vec![(0x00c5, 248), (0x00c4, 8)]
+        );
+        assert_eq!(
+            plan_spare_assignments(&[0x00c5, 0x00c4, 0x20ac], &[248, 8], &[(0x00c5, 248)]),
+            vec![(0x00c4, 8)]
+        );
+        assert_eq!(
+            plan_spare_assignments(&[0x00c5, 0x00c5, 0x00c4], &[248, 8], &[]),
+            vec![(0x00c5, 248), (0x00c4, 8)]
+        );
+        assert_eq!(
+            plan_spare_assignments(&[0x00d6, 0x20ac], &[248, 8], &[]),
+            vec![(0x00d6, 248), (0x20ac, 8)]
+        );
+        assert_eq!(
+            plan_spare_assignments(&[0x00c5], &[248, 8], &[(0x00c5, 248), (0x00c4, 8)]),
+            Vec::new()
+        );
     }
 
     #[test]

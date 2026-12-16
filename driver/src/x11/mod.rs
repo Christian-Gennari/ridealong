@@ -16,7 +16,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::session::DriverError;
 
-use self::input::select_spare_keycode;
+use self::input::select_spare_keycodes;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Atoms {
@@ -38,8 +38,8 @@ pub struct X11Backend {
     pub(crate) keymap: HashMap<u32, (u8, bool)>,
     pub(crate) shift_keycode: u8,
     pub(crate) keysyms_per_keycode: u8,
-    pub(crate) spare_keycode: Option<u8>,
-    pub(crate) spare_original_keysyms: Vec<u32>,
+    pub(crate) spare_keycodes: Vec<u8>,
+    pub(crate) active_remaps: HashMap<u32, u8>,
     pub(crate) has_xtest: bool,
     pub(crate) has_xshm: bool,
     pub(crate) bits_per_pixel: u8,
@@ -122,8 +122,8 @@ impl X11Backend {
             keymap: keymap_info.keymap,
             shift_keycode: keymap_info.shift_keycode,
             keysyms_per_keycode: keymap_info.keysyms_per_keycode,
-            spare_keycode: keymap_info.spare_keycode,
-            spare_original_keysyms: keymap_info.spare_original_keysyms,
+            spare_keycodes: keymap_info.spare_keycodes,
+            active_remaps: HashMap::new(),
             has_xtest,
             has_xshm,
             bits_per_pixel,
@@ -187,8 +187,7 @@ struct KeymapInfo {
     keymap: HashMap<u32, (u8, bool)>,
     shift_keycode: u8,
     keysyms_per_keycode: u8,
-    spare_keycode: Option<u8>,
-    spare_original_keysyms: Vec<u32>,
+    spare_keycodes: Vec<u8>,
 }
 
 fn build_keymap(conn: &RustConnection) -> Result<KeymapInfo, String> {
@@ -234,14 +233,7 @@ fn build_keymap(conn: &RustConnection) -> Result<KeymapInfo, String> {
         }
     }
 
-    let spare_keycode = select_spare_keycode(min_keycode, max_keycode, &used_keycodes);
-    let spare_original_keysyms = spare_keycode
-        .and_then(|keycode| {
-            rows.iter()
-                .find(|(candidate, _)| *candidate == keycode)
-                .map(|(_, row)| row.clone())
-        })
-        .unwrap_or_default();
+    let spare_keycodes = select_spare_keycodes(min_keycode, max_keycode, &used_keycodes);
 
     let shift_keycode = keymap
         .get(&0xffe1)
@@ -251,8 +243,7 @@ fn build_keymap(conn: &RustConnection) -> Result<KeymapInfo, String> {
         keymap,
         shift_keycode,
         keysyms_per_keycode: per_keycode as u8,
-        spare_keycode,
-        spare_original_keysyms,
+        spare_keycodes,
     })
 }
 

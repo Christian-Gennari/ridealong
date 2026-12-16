@@ -242,15 +242,20 @@ impl Shared {
             sessions.drain_all_input()
         };
         let mut x11 = lock_x11(self);
-        perform_releases(&mut x11, &releases)
+        let result = perform_releases(&mut x11, &releases);
+        let _ = x11.restore_remapped_keycodes();
+        result
     }
 
     fn release_releases(&self, releases: &[HeldRelease]) -> (Vec<String>, Vec<String>) {
-        if releases.iter().all(HeldRelease::is_empty) {
-            return (Vec::new(), Vec::new());
-        }
         let mut x11 = lock_x11(self);
-        perform_releases(&mut x11, releases)
+        let result = if releases.iter().all(HeldRelease::is_empty) {
+            (Vec::new(), Vec::new())
+        } else {
+            perform_releases(&mut x11, releases)
+        };
+        let _ = x11.restore_remapped_keycodes();
+        result
     }
 }
 
@@ -1722,6 +1727,10 @@ fn method_scroll(shared: &Shared, params: &Map<String, Value>) -> Result<Value, 
     Ok(json!({"ok": true}))
 }
 
+const REMAP_SETTLE_MS: u64 = 30;
+const REMAP_EXHAUSTED_DELAY_MS: u64 = 50;
+const REMAP_RESTORE_DELAY_MS: u64 = 100;
+
 fn character_needs_remapping(x11: &X11Backend, character: char) -> bool {
     x11.lookup_keysym(char_to_keysym_for_typing(character)).is_none()
 }
@@ -1739,7 +1748,99 @@ fn type_text_uses_clipboard(x11: &X11Backend, characters: &[char], method: &str)
         && !x11.has_spare_keycode()
 }
 
-fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+fn upcoming_unmapped_keysyms(
+    x11: &X11Backend,
+    characters: &[char],
+    start_index: usize,
+    limit: usize,
+) -> Vec<u32> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut keysyms = Vec::new();
+    for character in &characters[start_index..] {
+        let keysym = char_to_keysym_for_typing(*character);
+        if x11.lookup_keysym(keysym).is_some()
+            || x11.remapped_keycode(keysym).is_some()
+            || keysyms.contains(&keysym)
+        {
+            continue;
+        }
+        keysyms.push(keysym);
+        if keysyms.len() >= limit {
+            break;
+        }
+    }
+    keysyms
+}
+
+fn tap_keycode_with_shift(
+    x11: &mut X11Backend,
+    sessions: &SessionManager,
+    session_id: &str,
+    keycode: u8,
+    needs_shift: bool,
+) -> Result<(), DriverError> {
+    let shift_keycode = x11.shift_keycode();
+    let shift_already_held = sessions.is_key_held(session_id, shift_keycode);
+    let press_shift = needs_shift && !shift_already_held;
+    if press_shift {
+        x11.key_press(shift_keycode)?;
+    }
+    let result = x11
+        .key_tap(keycode)
+        .and_then(|_| {
+            if press_shift {
+                x11.key_release(shift_keycode)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|_| x11.sync());
+    if let Err(error) = result {
+        if press_shift {
+            let _ = x11.key_release(shift_keycode);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn finish_remapped_keycodes(shared: &Shared) -> Result<(), DriverError> {
+    let has_active = {
+        let x11 = lock_x11(shared);
+        x11.has_active_remaps()
+    };
+    if !has_active {
+        return Ok(());
+    }
+    thread::sleep(Duration::from_millis(REMAP_RESTORE_DELAY_MS));
+    let mut x11 = lock_x11(shared);
+    x11.restore_remapped_keycodes()
+}
+
+fn method_type_text(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let result = method_type_text_inner(shared, params);
+    let finish = finish_remapped_keycodes(shared);
+    match result {
+        Ok(value) => {
+            finish?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = finish;
+            Err(error)
+        }
+    }
+}
+
+fn method_type_text_inner(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
     let lease_token = opt_string(params, "leaseToken")?;
     {
@@ -1803,72 +1904,81 @@ fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
         }));
     }
 
-    for (index, character) in characters.iter().enumerate() {
-        let sessions = lock_sessions(shared);
-        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
-        let keysym = char_to_keysym_for_typing(*character);
-        let mut x11 = lock_x11(shared);
-        if let Some((keycode, needs_shift)) = x11.lookup_keysym(keysym) {
-            let shift_keycode = x11.shift_keycode();
-            let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
-            let press_shift = needs_shift && !shift_already_held;
-            if press_shift {
-                x11.key_press(shift_keycode)?;
-            }
-            let result = x11
-                .key_tap(keycode)
-                .and_then(|_| {
-                    if press_shift {
-                        x11.key_release(shift_keycode)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| x11.sync());
-            if let Err(error) = result {
-                if press_shift {
-                    let _ = x11.key_release(shift_keycode);
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        let keysym = char_to_keysym_for_typing(character);
+        let mapping_changed;
+        {
+            let sessions = lock_sessions(shared);
+            shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+            let mut x11 = lock_x11(shared);
+            if let Some((keycode, needs_shift)) = x11.lookup_keysym(keysym) {
+                tap_keycode_with_shift(
+                    &mut x11,
+                    &sessions,
+                    &session_id,
+                    keycode,
+                    needs_shift,
+                )?;
+                mapping_changed = false;
+            } else if let Some(keycode) = x11.remapped_keycode(keysym) {
+                let needs_shift = char_needs_shift_when_remapped(character);
+                tap_keycode_with_shift(
+                    &mut x11,
+                    &sessions,
+                    &session_id,
+                    keycode,
+                    needs_shift,
+                )?;
+                mapping_changed = false;
+            } else if x11.has_free_spare_keycode() {
+                let free = x11.free_spare_keycode_count();
+                let upcoming = upcoming_unmapped_keysyms(&x11, &characters, index, free);
+                let assignments = x11.assign_spare_keysyms(&upcoming)?;
+                if assignments.is_empty() {
+                    return Err(DriverError::UnsupportedCapability(format!(
+                        "no spare keycode is available for character U+{:04X}",
+                        character as u32
+                    )));
                 }
-                return Err(error);
-            }
-        } else if x11.has_spare_keycode() {
-            let needs_shift = char_needs_shift_when_remapped(*character);
-            let shift_keycode = x11.shift_keycode();
-            let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
-            let press_shift = needs_shift && !shift_already_held;
-            if press_shift {
-                x11.key_press(shift_keycode)?;
-            }
-            let result = x11
-                .tap_with_remapped_spare(keysym)
-                .and_then(|_| {
-                    if press_shift {
-                        x11.key_release(shift_keycode)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| x11.sync());
-            if let Err(error) = result {
-                if press_shift {
-                    let _ = x11.key_release(shift_keycode);
+                mapping_changed = true;
+            } else if x11.has_spare_keycode() {
+                drop(x11);
+                drop(sessions);
+                thread::sleep(Duration::from_millis(REMAP_EXHAUSTED_DELAY_MS));
+                let sessions = lock_sessions(shared);
+                shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+                let mut x11 = lock_x11(shared);
+                x11.restore_remapped_keycodes()?;
+                let free = x11.free_spare_keycode_count();
+                let upcoming = upcoming_unmapped_keysyms(&x11, &characters, index, free);
+                let assignments = x11.assign_spare_keysyms(&upcoming)?;
+                if assignments.is_empty() {
+                    return Err(DriverError::UnsupportedCapability(format!(
+                        "no spare keycode is available for character U+{:04X}",
+                        character as u32
+                    )));
                 }
-                return Err(error);
+                mapping_changed = true;
+            } else if char_to_keysym(character).is_some() {
+                return Err(DriverError::UnsupportedCapability(format!(
+                    "no keycode is mapped for character U+{:04X}",
+                    character as u32
+                )));
+            } else {
+                return Err(DriverError::UnsupportedCapability(format!(
+                    "cannot type character U+{:04X}",
+                    character as u32
+                )));
             }
-        } else if char_to_keysym(*character).is_some() {
-            return Err(DriverError::UnsupportedCapability(format!(
-                "no keycode is mapped for character U+{:04X}",
-                *character as u32
-            )));
-        } else {
-            return Err(DriverError::UnsupportedCapability(format!(
-                "cannot type character U+{:04X}",
-                *character as u32
-            )));
         }
-        drop(x11);
-        drop(sessions);
-        if index + 1 < characters.len() {
+        if mapping_changed {
+            thread::sleep(Duration::from_millis(REMAP_SETTLE_MS));
+            continue;
+        }
+        index += 1;
+        if index < characters.len() {
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -2754,7 +2864,7 @@ impl BatchContext for RpcBatchContext<'_> {
             BatchAction::TypeText { text, method } => {
                 params.insert("text".to_string(), Value::String(text.clone()));
                 params.insert("method".to_string(), Value::String(method.clone()));
-                method_type_text(self.shared, &params)
+                method_type_text_inner(self.shared, &params)
             }
             BatchAction::Key {
                 key,
@@ -2913,7 +3023,9 @@ fn method_actions_batch(
         session_id: session_id.clone(),
         lease_token,
     };
-    Ok(execute_batch(&session_id, &actions, &mut context))
+    let result = execute_batch(&session_id, &actions, &mut context);
+    let _ = finish_remapped_keycodes(shared);
+    Ok(result)
 }
 
 fn format_iso8601(time: SystemTime) -> String {
