@@ -1,232 +1,302 @@
-<h1><img src="docs/images/mark.svg" width="28" alt=""> Ridealong</h1>
+<div align="center">
 
-**A real browser and full desktop for any AI agent. Plug it into anything that speaks MCP, ride along, and take the wheel when you need to.**
+<h1><img src="docs/images/mark.svg" width="32" align="absmiddle" alt=""> Ridealong</h1>
 
-Ridealong runs a real, logged-in Brave browser and native Linux desktop (Xvfb + Rust `ridealong-desktop` driver) in a hardened container — or directly on your own Linux desktop in host takeover mode. Claude Code, Codex, Antigravity CLI, Cursor, Hermes or any other MCP client can drive both web pages and desktop apps. You follow along live from a web viewer, steer agents mid-task, and step in whenever an agent hits 2FA, a CAPTCHA, or a protected action.
+<p><strong>A real browser and full desktop for any AI agent.<br>Plug it into anything that speaks MCP, ride along live, and take the wheel whenever you need to.</strong></p>
 
-**Setup is one command** on Linux, macOS or Windows with Docker. It takes about two minutes and connects your agents for you:
+<p>
+  <a href="#install">Install</a> &middot;
+  <a href="#using-it">Using it</a> &middot;
+  <a href="#guardrails-and-site-rules">Guardrails</a> &middot;
+  <a href="#desktop-apps-and-host-takeover">Desktop &amp; Host Mode</a> &middot;
+  <a href="#skills-routines-and-memory">Skills</a> &middot;
+  <a href="#connect-any-mcp-client">MCP Setup</a> &middot;
+  <a href="#security">Security</a>
+</p>
 
-```
+</div>
+
+---
+
+Ridealong runs a real, logged-in Brave browser and a native Linux desktop (`Xvfb` + Rust `ridealong-desktop` driver) inside a hardened Docker container — or directly on your own desktop in opt-in host takeover mode. Claude Code, Codex, Antigravity CLI, Cursor, Gemini CLI, Hermes, or any other MCP client can drive both web pages and native desktop apps while you watch live from any device, steer agents mid-task, and step in for 2FA, CAPTCHAs, or protected actions.
+
+**Setup is one command** on Linux, macOS, or Windows with Docker. It takes about two minutes and connects your agents automatically:
+
+```bash
 npm install -g @christian-gennari/ridealong && ridealong up
 ```
 
 [![Claude filters flights on Kayak while Codex types a hotel search on Booking.com, each in its own window, then both need you and take turns](docs/images/demo.webp)](docs/demo.mp4)
 
-<sub>Real agent sessions on real sites through Ridealong. The steps are scripted, waits are cut, and the film is sped up and zoomed in on the action. [Watch the full-size video](docs/demo.mp4).</sub>
+<sub>Real agent sessions on real sites through Ridealong. Steps are scripted, waits are cut, and the clip is sped up and zoomed in on the action. <a href="docs/demo.mp4">Watch the full-size video</a>.</sub>
 
 ![Claude working on a real Grafana dashboard in its own window, with two more sessions running](docs/images/working.png)
 
-## Why
+## Why Ridealong
 
-Agents get stuck wherever there's no API: dashboards, admin panels, native desktop apps, anything behind a login. Headless browsers can't get past 2FA, and you can't see what they're doing. Ridealong gives agents a real browser and desktop that stay signed in, and gives you a live view with instant takeover and ironclad cleanup.
+Agents get stuck wherever there is no API: internal dashboards, admin consoles, native desktop apps, and anything behind a login or 2FA. Headless browsers get blocked, lose sessions, and hide what the agent is doing. Ridealong gives your agents a persistent, signed-in browser and desktop — and gives you a live view with instant human takeover and guaranteed cleanup.
 
-- **Real browser + full desktop:** Brave with a persistent profile plus a native Rust desktop driver (`desktop_*` tools, XShm capture, batched actions, EWMH windows, AT-SPI2 accessibility) inside a locked-down Xvfb container — or opt-in native host takeover directly on Linux.
-- **Live viewer & mid-task steering:** see the agent's cursor and annotations from any device, nudge active sessions mid-task (`ridealong_steer`), or talk via local push-to-talk (and optional BYOK cloud voice).
-- **Human handover & tutoring:** the agent asks, the viewer tells you it's your turn, you hand back. Switch any session into read-only **Tutoring mode** so the agent can annotate and guide you without touching input.
-- **Safe by default, zero friction in Docker:** the viewer is locked while agents work, agents pause immediately when you take control or hit **Stop** (or double-`Esc` on host), and every session's tabs, windows, processes, overlays and clipboard changes are cleaned up when it ends. Guardrail approval pauses default to **Off** in the sandboxed container (toggle **Standard / Careful / Strict** anytime) and **Strict** on bare-metal host takeover.
-- **Plug and play:** one command connects any MCP client. There are no providers or plugins to add, and any model works.
-- **Parallel agents & reusable skills:** every session gets its own browser window and process group, and local Markdown skills, routines and memory notes live right beside your profile.
+- **Real browser + full desktop** — Persistent Brave profile alongside a native Rust desktop driver (`desktop_*` tools, XShm/PipeWire capture with frame deltas, batched actions, window management, and AT-SPI2 accessibility) in a locked-down container or directly on your host.
+- **Live viewer & mid-task steering** — Watch every cursor move and overlay annotation from desktop or phone, redirect running agents mid-task (`ridealong_steer`), or speak with local push-to-talk voice and live captions.
+- **Human handover & Tutoring mode** — When an agent hits 2FA or a CAPTCHA, the viewer lights up with **Your turn** and queues requests cleanly. Flip any session into read-only **Tutoring mode** so the agent annotates your screen to guide you without touching input.
+- **Safe by default, friction-free in Docker** — The viewer stays locked while agents work, pauses immediately on takeover or **Stop** (or double-`Esc` on host), and reaps every session's tabs, windows, child processes, overlays, and clipboard changes on exit. Guardrail pauses default to **Off** in the sandboxed container and **Strict** on bare-metal host takeover.
+- **Plug and play** — Standard local MCP server. One command wires up your installed clients with no plugins, providers, or model lock-in.
+- **Parallel agents & local workflows** — Every MCP connection gets its own window, process group, and label. Reusable Markdown skills, scheduled routines, and memory notes live right beside your profile.
 
 ## Install
 
-You need Docker with Compose (on macOS and Windows, [Docker Desktop](https://docs.docker.com/desktop/)) and Node.js 18 or later, which you already have if you use Claude Code, Codex or Gemini CLI. The image runs natively on x86-64 and ARM, including Apple Silicon.
+**Requirements:** Docker with Compose ([Docker Desktop](https://docs.docker.com/desktop/) on macOS and Windows) and Node.js 18+. The container image runs natively on `x86_64` and `arm64` (including Apple Silicon).
 
-```
+```bash
 npm install -g @christian-gennari/ridealong
 ridealong up
 ```
 
-It downloads about 350 MB the first time, prints your viewer link and connects the MCP clients it finds. Then open the viewer, choose **Control**, sign into your accounts in Brave, and go back to **Auto**.
+On first run, `ridealong up` pulls the image (~350 MB), prints your viewer URL, and connects any supported MCP clients it finds. Open the viewer, switch to **Control**, sign into the accounts you want agents to use in Brave, and switch back to **Auto**.
 
-Everything runs in one container, so the only thing installed on your machine is the `ridealong` command. It starts again on its own after a reboot (on macOS and Windows, once Docker Desktop is running).
+Everything runs inside a single container — the only thing installed on your host is the `ridealong` CLI. The container restarts automatically after reboot (once Docker Desktop is running on macOS/Windows).
 
-You can also run it from a clone, which builds the image if it can't download it: `git clone https://github.com/Christian-Gennari/ridealong && cd ridealong && ./ridealong up`. That puts the command in `~/.local/bin`, and `ridealong update` then updates the clone with `git pull`.
+> **Running from source:** `git clone https://github.com/Christian-Gennari/ridealong && cd ridealong && ./ridealong up` builds the image locally if needed, links `ridealong` into `~/.local/bin`, and makes `ridealong update` pull updates via `git pull`.
 
-| Command | What it does |
+### CLI reference
+
+| Command | Description |
 |---|---|
-| `ridealong up` | Start it, building it the first time |
-| `ridealong down` | Stop it |
-| `ridealong restart` | Restart it |
-| `ridealong status` | Show whether it's healthy and where to find it |
-| `ridealong logs` | Follow the logs |
-| `ridealong update` | Get the latest image, including Brave, and restart. It tells you when a newer `ridealong` command is out too |
-| `ridealong connect` | Connect MCP clients you've installed since |
-| `ridealong uninstall` | Remove the container and agent config, keeping your profile and files |
-| `ridealong --name NAME <command>` | Run any command on a separate instance (or set `RIDEALONG_NAME`) |
+| `ridealong up` | Start the container (builds on first run from source) and connect MCP clients |
+| `ridealong down` | Stop the container |
+| `ridealong restart` | Restart the container |
+| `ridealong status` | Check health, active sessions, and viewer URLs |
+| `ridealong logs` | Stream container logs |
+| `ridealong update` | Pull the latest image (including Brave updates) and restart |
+| `ridealong connect` | Connect newly installed MCP clients |
+| `ridealong uninstall` | Remove the container and client config while keeping your profile and files |
+| `ridealong --name NAME <cmd>` | Run an isolated side-by-side instance (or set `RIDEALONG_NAME`) |
+| `ridealong host <subcommand>` | Manage opt-in Linux host takeover (`install`, `start`, `stop`, `status`, `enable`, `disable`, `uninstall`) |
 
-Brave only updates with the image, which is rebuilt every week, so run `ridealong update` regularly. The viewer reminds you after 14 days.
-
-Moving from an older install that ran directly on a Linux server? Run `ridealong migrate`. It asks for `sudo` once, removes that install and carries on with your existing Brave profile.
+> **Keep Brave current:** Brave updates with the container image (rebuilt weekly). Run `ridealong update` periodically; the viewer gently reminds you after 14 days.
+>
+> **Upgrading from an older host-installed version?** Run `ridealong migrate` — it asks for `sudo` once, removes the legacy host install, and preserves your Brave profile.
 
 ## Using it
 
-| Mode | What happens |
+### Control modes
+
+| Mode | Behavior |
 |---|---|
-| **Auto** | Locked while agents work, so a stray click can't disturb them. Unlocks when one asks for you, and locks again when you hand back. |
-| **Watch** | Always locked. If an agent asks for you, the viewer offers to unlock. |
-| **Control** | The browser is yours. The agent whose tab you are looking at waits until you release it; other agents keep working in their own tabs. |
+| **Auto** | Locked while agents work so stray clicks can't interfere. Unlocks automatically when an agent asks for you and re-locks when you hand back. |
+| **Watch** | Always locked. If an agent requests handover, the viewer offers to unlock. |
+| **Control** | You drive the screen. The agent whose session is shown finishes its current step and waits until you hand back; other agents keep working in their own windows. |
 
-Want to step in while an agent is working? Press **Control**, or click the screen and choose **Take control**. The agent whose session is on screen finishes its current action and waits until you release it. Other agents keep working. Click another session's tab and that one waits instead.
+To step in at any moment, press **Control** (or click the screen and choose **Take control**). Switch tabs in Brave or pick a different agent from the top bar to pause that session instead. Hit **Stop** in the top bar (or press `Ctrl+Space` for the floating control bar) to halt active agent input immediately.
 
-When an agent needs you, the whole viewer floods with that agent's colour and says **Your turn**, with the reason and how long it will wait. The browser stays clear in the middle and takes your keyboard straight away. Do what it asks and press **Hand back**.
+### Handovers, notifications, and mobile
+
+When an agent needs you, the viewer floods with that agent's accent color and displays **Your turn** with its reason and countdown. The browser stays interactive in the center — handle the prompt and press **Hand back**.
 
 ![The viewer flooded orange while Claude waits at a real GitLab sign-in page, with Codex queued behind it](docs/images/your-turn.png)
 
-Your agent's app hears about it too: Claude Code, and any client that supports MCP elicitation, shows the reason with a link to the viewer, and the prompt clears itself once you hand back. You can also answer it right there. Claude Code and Codex show it. Antigravity CLI doesn't show these prompts yet, so you rely on push and its chat there. Hermes gets no prompt: it would keep its agent waiting even after you hand back in the viewer, so its agent tells you in chat instead. A client that can't show the prompt declines on its own, and Ridealong keeps waiting for you in the viewer. The viewer also chimes and blinks its tab title.
+Clients that support MCP elicitation (including Claude Code and Codex) also surface the prompt with a direct viewer link and clear it automatically once you hand back. Clients without elicitation support (such as Antigravity CLI) fall back to viewer notifications and chat; Hermes notifies in chat so it never blocks after handback.
 
-To hear about it with no viewer open at all, press **Turn on** when the viewer offers notifications, once on each device you use. They arrive as real push notifications even with the viewer closed, in Chrome, Edge, Firefox and Safari. On an iPhone, add the viewer to your Home Screen first, which Apple requires. Brave needs **Use Google services for push messaging** turned on in its settings. To get a push on your phone when nothing's open, pass a URL, such as an [ntfy](https://ntfy.sh) topic: `ridealong up --notify https://ntfy.sh/your-secret-topic`. The reason the agent gave goes to that URL, so use one you trust.
-
-On a phone or tablet, the viewer adds a **Type into the browser** box whenever the screen is unlocked, because touch keyboards can't type into a remote screen. Tap the field in the browser, type or paste your code in the box, and press **Send**. Press **Enter** instead to type the text and then press Return, for a form that does not submit on its own.
+- **Web Push:** Click **Turn on** in the viewer once per device to receive native push notifications even with the viewer closed (Chrome, Edge, Firefox, Safari; add to Home Screen first on iOS; enable *Use Google services for push messaging* in Brave).
+- **Webhook / ntfy:** Pass any webhook URL such as an [ntfy](https://ntfy.sh) topic: `ridealong up --notify https://ntfy.sh/your-secret-topic`.
+- **Phone & tablet typing:** Whenever the screen unlocks on a touch device, a **Type into the browser** bar appears so you can type or paste codes cleanly and press **Send** or **Enter**.
 
 <img src="docs/images/phone.png" width="300" alt="Your turn on a phone, with a box for typing into the browser and a large Hand back button">
 
-Activity and settings live in the sidebar, in light or dark.
+### Mid-task steering, Tutoring mode, and Voice
+
+- **Steering:** Type a correction into the **Steer the agent** bar at the bottom of the viewer (or call `POST /api/steer` / `ridealong_steer`) to redirect an active session without cancelling it.
+- **Tutoring mode:** Put a session into read-only tutoring mode (`desktop_explain` / `desktop_annotate`) so the agent draws click-through boxes, arrows, and numbered steps on screen while input injection stays disabled.
+- **Voice & live captions:** Press the microphone button in the top bar for local push-to-talk voice steering with on-screen captions, with optional opt-in BYOK cloud voice (OpenAI Realtime or Gemini Live).
+
+Activity, settings, guardrails, and skills all live in the collapsible sidebar in light or dark mode.
 
 ![Ridealong in dark mode with the settings panel open, on a real Grafana page](docs/images/dark.png)
 
-## Site rules
+## Guardrails and site rules
 
-Under **Settings**, list the sites where agents must ask first, such as your bank, PayPal or your domain registrar. Agents can still read those sites. When one tries to click or type there, the viewer asks you to allow it for 10 minutes or block it. The check runs in Ridealong's wrapper, not in the agent, so a page can't talk an agent past it, and if the viewer is down the answer is no.
+Ridealong separates **global action guardrails** (switchable live under **Settings → Guardrails**) from **per-site browser rules** (**Settings → Ask before acting on**).
+
+### Guardrail strictness tiers
+
+| Tier | Default in | Behavior |
+|---|---|---|
+| **Off** | Docker container | No guardrail approval pauses. Ideal for unattended browser tasks, scheduled jobs, and sandboxed desktop app launches inside Docker. |
+| **Standard** | — | Prompts before high-risk actions such as shell/app launches, credential-sensitive fields, or destructive commands. |
+| **Careful** | — | Adds extra confirmation around state-changing desktop interactions and memory overwrites. |
+| **Strict** | Host takeover | Requires explicit approval for privileged, destructive, or sensitive actions directly on your real desktop. |
+
+> **Always enforced regardless of tier:** Site rules, **Control** mode locking, **Tutoring** read-only enforcement, and **Stop** / double-`Esc` panic halts always remain active.
+
+### Site rules
+
+Under **Settings → Ask before acting on**, list domains where agents must get your approval before interacting — such as banking portals, PayPal, or your domain registrar. Agents can still read those pages, but clicking or typing triggers a 10-minute allow/block prompt in the viewer.
 
 ![The viewer asking whether to allow Codex to act on booking.com](docs/images/approval.png)
 
-While any rule is set, `browser_run_code_unsafe` is turned off, because it could reach a protected site and act in one call.
+- Enforcement runs inside Ridealong's MCP wrapper, not in the agent — a malicious page cannot prompt-inject its way past it, and if the viewer is unreachable, the action is denied.
+- While any site rule is active, `browser_run_code_unsafe` is automatically disabled.
+- Site rules protect the active page in front of the agent; they cannot stop a script on another site from making cross-site requests with cookies, and an agent with host shell access could modify config files.
 
-Rules protect the page in front of the agent. They can't stop a script on another site from sending requests with your cookies, and an agent with a shell on the server could change them.
+## Desktop apps and host takeover
+
+Ridealong is not limited to Brave. Every container ships with the native Rust `ridealong-desktop` driver so agents can launch, inspect, annotate, and drive Linux desktop applications right alongside the browser.
+
+### Container desktop vs. Host takeover
+
+| Capability | Container mode (default) | Linux Host takeover (`ridealong host`) |
+|---|---|---|
+| **Environment** | Isolated Docker container (`Xvfb` + Brave + Linux apps) | Your live Linux graphical session (X11 or Wayland) |
+| **MCP invocation** | `ridealong mcp` | `ridealong mcp --host` |
+| **Default strictness** | **Off** (sandboxed; switch anytime in UI) | **Strict** (starts in `watch` mode) |
+| **Human priority** | Viewer `Auto` / `Control` lock + **Stop** button | Physical input detection + **double-`Esc`** panic halt |
+| **Session cleanup** | Rust PID 1 subreaper (`ridealong-desktop init`) + PGID kill | Per-session `systemd` slices with `cgroup.kill` |
+| **Best for** | Everyday agent browsing, scheduled jobs, isolated desktop apps | Guiding or automating apps already running on your main workstation |
+
+### Desktop driver highlights (`desktop_*` tools)
+
+- **Fast perception:** `desktop_snapshot`, `desktop_screenshot`, `desktop_frame_delta`, and `desktop_wait_for_change` combine XShm/PipeWire tile-diff capture with EWMH/compositor windows and AT-SPI2 accessibility trees.
+- **Reliable input:** `desktop_click`, `desktop_type`, `desktop_key`, `desktop_actions` (batched sequences with per-step lease & panic checks), `desktop_launch`, and `desktop_windows`.
+- **Invisible click-through overlays:** `desktop_annotate` and `desktop_explain` draw click-through shapes and step callouts that are hidden from agent captures via a capture-sync barrier so annotations never pollute agent vision.
+
+### Platform guides
+
+| Platform | Status & architecture guide |
+|---|---|
+| **Linux (Container & Host)** | Full support — X11 (XTest/XInput2/XShape) and Wayland portals (PipeWire/libei/layer-shell). See [`docs/host-linux.md`](docs/host-linux.md). |
+| **macOS** | Container mode via Docker Desktop; native host driver architecture (ScreenCaptureKit, AXUIElement, CoreGraphics, LaunchAgent) in [`docs/host-macos.md`](docs/host-macos.md). |
+| **Windows** | Container mode via Docker Desktop; native host driver architecture (WGC/DXGI, SendInput, UI Automation, Job Objects, UAC) in [`docs/host-windows.md`](docs/host-windows.md). |
+
+## Skills, routines and memory
+
+Save repeatable workflows once and reuse them across any MCP client. Everything is stored locally as plain Markdown and JSON right next to your browser profile (or XDG paths in host mode), and can be browsed, edited, or deleted from the viewer's **Skills** tab.
+
+| Feature | Storage | How it works |
+|---|---|---|
+| **Skills** | `skills/<id>/SKILL.md` | Reusable Markdown playbooks with optional frontmatter (`name`, `description`, `tags`, `strictness`, `mode`). Exposed to agents as MCP resources (`ridealong://skill/<id>`) and `ridealong_skill_*` tools. |
+| **Routines** | `routines/<id>.json` | Cron or interval schedules tied to a skill or prompt, with missed-run policies (`skip` / `run_once`), per-routine strictness, single-leader locking, and **Needs you** escalation. Managed via `ridealong_routine_*`. |
+| **Memory** | `memory/<key>.md` | Plain Markdown notes persisted by agents (`ridealong_memory_*`) with policy-gated overwrites and full visibility/deletion from the viewer. |
+
+See [`docs/skills.md`](docs/skills.md) for schemas, atomic write guarantees, and storage paths, and [`docs/agent-instructions.md`](docs/agent-instructions.md) for the instructions sent to connected agents.
 
 ## Parallel agents
 
-Every agent session gets its own window (one tab in it to start with) and its own label (Claude, Claude 2, and so on), so sessions can work at the same time without touching each other's pages. They share one browser profile, so they also share logins. A window that isn't on screen keeps working, because a hidden tab in a shared window would get no clicks or key presses. A tab a session opens with `browser_tabs` new gets a window of its own too. The tabs are grouped by session and close when the session ends, also when the agent is killed and can't say goodbye. Ridealong tracks each session's tabs by id, so if an agent opens and closes tabs, its next call still lands in one of its own tabs, and ending the session closes exactly the tabs it opened. The tab list an agent sees (the "Open tabs" block and `browser_tabs`) shows only its own tabs, numbered from 0. `select` and `close` use those numbers, and a number outside the list is refused. Pages that its tabs open (`target=_blank`, `window.open`) belong to the session and close with it. The viewer gives each tab to one session only, so sessions that open tabs at the same moment can't take the same one.
+Every MCP connection receives its own browser window, process group, and label (`Claude`, `Claude 2`, `Codex`, etc.). Sessions share your logged-in Brave profile without stepping on each other's pages:
 
-The screen stays on one session rather than flipping between them. With two or more running, the **sessions** dropdown in the top bar shows what each one is doing and which one needs you. Pick one to watch it, or in Control mode click its tab in Brave: the two always stay in sync. If several sessions need you, their requests queue, and each comes forward in turn. An agent's time limit starts when its request comes forward, not when it asked, and a queued agent keeps waiting (up to three times the limit in total).
+- **Strict tab isolation:** Each session's `browser_tabs` list shows only its own tabs (numbered from `0`). Popups (`target=_blank`, `window.open`) belong to the parent session and close automatically when it exits or crashes.
+- **Calm screen switching:** The viewer stays focused on one session instead of jumping around. When two or more agents run concurrently, use the **sessions** dropdown in the top bar to monitor or switch between them. Handover requests queue in order, and each agent's countdown starts only when its turn comes forward.
 
 ![The sessions dropdown listing Claude, Codex and Gemini with what each is doing](docs/images/sessions.png)
 
-Agent clients often keep a session's connection open long after its work is done. After 15 minutes without a browser call, a session leaves the dropdown (unless it needs you). After 2 hours, Ridealong closes its tab and frees its place, but keeps the connection: if the agent comes back, it gets a new tab and a note that the old one was closed. Change the limits with `RIDEALONG_IDLE_HIDE_MIN` and `RIDEALONG_IDLE_RELEASE_MIN` in `~/.config/ridealong/config.env`, then run `ridealong up`. 0 turns either off.
-
-Isolation is per MCP connection. Subagents of one agent session share one connection, so they share one current tab: if two of them use the browser at once, their clicks and typing can land in each other's pages. Ridealong runs the calls of one connection one at a time, and when it sees calls overlap while the session switches between its tabs, it adds a note to the answer (at most once a minute) saying so.
-
-For an orchestrator with parallel browser workers, run each worker as its own client process, for example a separate `claude -p` or `codex exec` that uses `ridealong mcp`. Each process is then its own session with its own tab and label. If the workers must be subagents of one session, give browser work to one subagent at a time.
+- **Idle reclamation:** Sessions inactive for 15 minutes hide from the dropdown; after 2 hours their tab is closed while keeping the MCP connection alive (reopened automatically on the next call). Tune via `RIDEALONG_IDLE_HIDE_MIN` and `RIDEALONG_IDLE_RELEASE_MIN` in `~/.config/ridealong/config.env` (`0` disables).
+- **Subagents & orchestrators:** Isolation is per MCP connection. For parallel browser workers, spawn each worker as its own client process (e.g. separate `claude -p` or `codex exec` runs using `ridealong mcp`) so each gets a dedicated window.
 
 ## Reaching the viewer
 
-The viewer controls a logged-in browser, so it stays on `127.0.0.1` unless you choose otherwise. `ridealong up` picks the option automatically; override it with `--network`.
+Because the viewer controls a logged-in browser, it binds to `127.0.0.1` by default. `ridealong up` picks the best option automatically; override anytime with `--network`.
 
-| Option | How | Best for |
+| Option | Setup | Best for |
 |---|---|---|
-| **Tailscale** (recommended) | Detected automatically. Gives a private `https://` link. | Any device, including your phone, with no open ports. |
-| **SSH tunnel** | The default without Tailscale: `ssh -L 6086:127.0.0.1:6086 you@server`, then open `http://127.0.0.1:6086`. | Occasional use, nothing to install. |
-| **Your own proxy** | Point Cloudflare Tunnel or a reverse proxy at `127.0.0.1:6086`, with your own login in front, and tell the viewer its address: `--allow-host viewer.example.com`. | If you already run one. |
-| **LAN** | `--network lan` gives a secret link over plain HTTP. | Trusted home networks only. |
+| **Tailscale** *(recommended)* | Auto-detected. Exposes a private `https://` link on your tailnet. | Desktop, laptop, and phone access with zero open ports. |
+| **SSH tunnel** | Default without Tailscale: `ssh -L 6086:127.0.0.1:6086 you@server`, then open `http://127.0.0.1:6086`. | Quick remote access with nothing extra to install. |
+| **Your own proxy** | Point Cloudflare Tunnel or a reverse proxy (with your own auth) at `127.0.0.1:6086` and pass `--allow-host viewer.example.com`. | Existing self-hosted ingress setups. |
+| **LAN** | `ridealong up --network lan` generates a secret HTTP link. | Trusted home networks only. |
 
-Never expose the viewer to the internet without a login in front of it.
+> Never expose the viewer directly to the public internet without authentication in front of it.
 
 ## Connect any MCP client
 
-Ridealong is a standard MCP server, so it's plug and play: if a tool can run a local MCP server, it works, whichever model is behind it. Everything points at one command, `ridealong mcp`, which also starts the container if it's stopped.
+Any client that can launch a local stdio MCP server works out of the box — point it at `ridealong mcp` (which starts the container if stopped) or `ridealong mcp --host` for host takeover mode.
 
-On Windows, register `node` with the path to the command instead, because clients can't start npm's `ridealong.cmd` without a shell. `ridealong connect` does this for you; for anything else, use `"command": "node", "args": ["C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@christian-gennari\\ridealong\\ridealong", "mcp", "--agent", "Cursor"]` (`npm root -g` shows the folder).
-
-`ridealong up` connects Claude Code, Codex, Antigravity CLI, Gemini CLI and Hermes if it finds them. For anything else:
+`ridealong up` automatically configures Claude Code, Codex, Antigravity CLI, Gemini CLI, and Hermes when present. To register a client manually:
 
 ```bash
 claude mcp add ridealong -- ridealong mcp --agent Claude      # Claude Code
 codex mcp add ridealong -- ridealong mcp --agent Codex        # Codex
-agy mcp add ridealong ridealong mcp --agent Antigravity        # Antigravity CLI
+agy mcp add ridealong ridealong mcp --agent Antigravity       # Antigravity CLI
 gemini mcp add ridealong ridealong mcp --agent Gemini         # Gemini CLI
 ```
 
-Tools configured with JSON, like Cursor and Claude Desktop, use this:
+For JSON-configured clients such as **Cursor** or **Claude Desktop**:
 
 ```json
 {
   "mcpServers": {
-    "ridealong": { "command": "ridealong", "args": ["mcp", "--agent", "Cursor"] }
+    "ridealong": {
+      "command": "ridealong",
+      "args": ["mcp", "--agent", "Cursor"]
+    }
   }
 }
 ```
 
-`--agent` is the name you'll see in the viewer. Clients receive the usage rules when they connect. If your client has a tool timeout, set it above 11 minutes, because `browser_handover` waits up to 10 for you. `ridealong connect` does this for Codex and Hermes.
+<details>
+<summary>Client-specific notes (Windows, Codex headless, timeouts, ChatGPT)</summary>
 
-`codex exec` (headless Codex) fails every call with "MCP tool call requires approval" unless the server has `default_tools_approval_mode = "approve"` under `[mcp_servers.ridealong]` in `~/.codex/config.toml`. `ridealong connect` sets it. If you registered Codex by hand, add that line.
+- **Windows:** Register `node` directly with the path to `ridealong` (clients cannot invoke npm's `ridealong.cmd` without a shell). `ridealong connect` handles this automatically; manually, use `"command": "node", "args": ["C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@christian-gennari\\ridealong\\ridealong", "mcp", "--agent", "Cursor"]` (run `npm root -g` to confirm the path).
+- **Tool timeout:** Set your client's MCP tool timeout above **11 minutes** so `browser_handover` / `desktop_handover` can wait up to 10 minutes for you (`ridealong connect` sets this for Codex and Hermes).
+- **Headless Codex (`codex exec`):** Requires `default_tools_approval_mode = "approve"` under `[mcp_servers.ridealong]` in `~/.codex/config.toml` (`ridealong connect` sets this automatically).
+- **ChatGPT web/desktop apps:** Only support remote MCP servers; use Codex instead so your browser is never exposed to the public internet.
 
-The ChatGPT web and desktop apps can't use it: they only connect to remote MCP servers, and this one shouldn't be exposed to the internet. Use Codex instead.
+</details>
 
 ## Files and localhost
 
-Brave runs in a container, so it sees only one folder of yours, `~/ridealong-files`. Agents upload from it and downloads land in it. Agents only ever see and give your computer's paths, so the paths they get back work as they are, on Windows too. When a page load turns into a download, the answer names the saved file. If two sessions download at the same moment and the file cannot be matched to one of them, the answer lists the new files and says so.
+- **Shared folder (`~/ridealong-files`):** The container mounts only `~/ridealong-files` for uploads and downloads. Agents always receive your host's real paths (including on Windows), and downloads are automatically matched back to the session that triggered them.
+- **Reaching local dev servers:** Inside the container, `localhost` refers to the container itself. Agents reach services on your machine at `http://host.docker.internal:<port>` (works automatically on Docker Desktop; on Linux bind your server to `0.0.0.0`, or start Ridealong with `ridealong up --host-network` if you prefer sharing the host network stack).
 
-`localhost` in this browser is the container, not your machine. Agents reach your machine at `host.docker.internal` instead, for example `http://host.docker.internal:3000`, and they're told so when they connect. With Docker Desktop that reaches anything running on your computer. On Linux, the server must listen on all addresses, not only `127.0.0.1`; otherwise use `ridealong up --host-network`, which lets Brave share the server's network, so you give up the network isolation. `--host-network` only exists on Linux, because Docker Desktop's host network is its VM's.
+## Architecture and development
 
-## Linux desktop and host takeover
+```text
+  MCP Clients (Claude, Codex, Cursor, Gemini, Hermes, ...)
+        │  stdio (ridealong mcp)
+        ▼
+  MCP Wrapper  ──► @playwright/mcp (Brave CDP, per-session tab isolation)
+        │      ──► ridealong-desktop serve (Rust: capture, input, AT-SPI2, overlay)
+        │      ──► Skills / Routines / Memory store (local Markdown & JSON)
+        ▼
+  Viewer Server (:6086) ◄──► Web Viewer (noVNC + SSE + Steering + Voice + Guardrails)
+```
 
-Container mode is not limited to Brave: Ridealong includes a native Linux
-desktop driver (`ridealong-desktop`) and `desktop_*` tools so agents can work
-with native apps alongside the browser. `desktop_snapshot`/`desktop_screenshot`
-read windows and the accessibility tree; `desktop_click`, `desktop_type`,
-`desktop_key`, `desktop_launch`, `desktop_actions`, `desktop_windows` and the
-rest act through X11 or Wayland portals with AT-SPI2 fallback. Tutor mode
-(`desktop_explain`/`desktop_annotate`) adds click-through annotations without
-touching input, and `desktop_handover` waits for the human.
+- **Inside the container:** `ridealong-desktop init` (Rust PID 1 subreaper) supervises `Xvfb`, a minimal window manager, Brave, `ridealong-desktop serve`, `x11vnc`, and the viewer server — automatically restarting crashed components and reaping orphaned session processes. Only the viewer port leaves the container; VNC, the desktop driver socket, and Brave's CDP port stay internal.
+- **Persistent state:** Brave's profile, skills, routines, and memory live under `~/.ridealong-browser`, surviving container rebuilds and updates.
 
-Host takeover mode runs directly on your Linux desktop (no Docker) with
-`ridealong host install|start|stop|status|enable|disable|uninstall`. It uses a
-systemd user service, per-session systemd slices with `cgroup.kill` cleanup,
-physical input detection and a double-Esc panic switch. The viewer starts in
-watch mode with strict policy, pauses agents on real human input, and requires
-an explicit hand back. See [`docs/host-linux.md`](docs/host-linux.md).
+### Testing and contributing
 
-The click-through overlay and guardrails apply to both modes: annotation
-surfaces ignore mouse input, overlays are hidden from agent captures,
-and site rules protect the browser. Policy strictness can be switched live in
-the viewer between **Off** (default in the sandboxed Docker container so
-unattended tasks and terminal launches run without approval pauses),
-**Standard**, **Careful**, and **Strict** (default in bare-metal host takeover
-mode). Site rules, Control mode, Tutoring mode and Stop always remain active.
-Steering (`POST /api/steer` and `ridealong_steer`) lets you redirect an agent
-mid-task, and local push-to-talk voice (with optional opt-in BYOK OpenAI
-Realtime / Gemini Live), live captions and push notifications are built in.
+```bash
+# Node test suites (CLI, viewer, shared, desktop, host, voice, skills, MCP, contracts)
+npm test
+npm --prefix viewer test
+node --test shared/test/*.test.mjs docker/test/*.test.mjs desktop/test/*.test.mjs \
+  host/test/*.test.mjs voice/test/*.test.mjs skills/test/*.test.mjs \
+  mcp/test/*.test.mjs tests/contract/*.test.mjs
 
-Host-mode architecture for the other platforms is documented in
-[`docs/host-macos.md`](docs/host-macos.md) (ScreenCaptureKit, AXUIElement,
-CoreGraphics event tagging, launchd, Screen Recording/Accessibility/Input
-Monitoring permissions) and [`docs/host-windows.md`](docs/host-windows.md)
-(WGC/DXGI, SendInput `dwExtraInfo` tagging, UI Automation, layered
-click-through overlay, Job Objects and UAC elevation limits).
+# Rust desktop driver tests
+cargo test --manifest-path driver/Cargo.toml --locked
 
-## Skills, routines and memory
+# Full container end-to-end smoke test (isolated instance; never touches your main install)
+node scripts/smoke.mjs
+```
 
-Persistent local workflows live in Markdown and JSON under the profile
-(container) or XDG paths (host): reusable `SKILL.md` skills, scheduled routines
-with cron/interval schedules, missed-run policies, approvals and Needs you
-entries, and plain Markdown memory notes. Agents read skills as MCP resources
-(`ridealong://skill/<id>`) and manage them with `ridealong_skill_*`,
-`ridealong_routine_*` and `ridealong_memory_*` tools; the viewer has a
-**Skills** panel tab to create, inspect, edit and delete them. See
-[`docs/skills.md`](docs/skills.md) and
-[`docs/agent-instructions.md`](docs/agent-instructions.md).
+To test a local build alongside your main Ridealong install without affecting it, use a named instance with dedicated ports:
 
-## How it works
+```bash
+ridealong --name dev up --build --port 6090
+RIDEALONG_NAME=dev ridealong mcp --agent Dev
+```
 
-One container runs `ridealong-desktop init` (a Rust PID 1 subreaper), Xvfb, a bare window manager, Brave, `ridealong-desktop serve` (capture, input, accessibility, click-through overlay and frame deltas), x11vnc and the viewer, with a supervisor that brings back whatever stops and reaps orphaned session processes. If Brave freezes, the viewer offers to restart it. Brave's profile and skills live in `~/.ridealong-browser` on the server, so logins and workflows survive updates.
-
-`ridealong mcp` runs a wrapper inside the container (or against the local host daemon with `ridealong mcp --host`), combining a pinned `@playwright/mcp` with `desktop_*` and `ridealong_*` tools. It tells the viewer and browser extension what's happening, enforces server-side input locking and control leases while you have control, supports mid-task steering, tutoring mode and optional policy tiers, and cleans up every session's tabs, windows, processes, overlays and clipboard writes on disconnect. If the viewer goes down, agents keep working and rejoin when it comes back.
-
-Only the viewer port leaves the container. VNC, the desktop driver socket and Brave's debugging port stay inside it.
-
-To work on Ridealong itself, run the Node test suites (`npm test`, `npm --prefix viewer test`, and `node --test shared/test/*.test.mjs docker/test/*.test.mjs desktop/test/*.test.mjs host/test/*.test.mjs voice/test/*.test.mjs skills/test/*.test.mjs tests/contract/*.test.mjs mcp/test/*.test.mjs`), `cargo test --locked` inside `driver/`, and `node scripts/smoke.mjs` to boot the real image. Smoke uses its own instance name, so it never touches a Ridealong you already run. To try a build next to your real install, use a named instance: `ridealong --name dev up --build --port 6090`. It has its own container, image, config (`~/.config/ridealong-dev`) and profile (`~/.ridealong-browser-dev`), is never linked into `~/.local/bin`, and is not connected to your agents. It must have its own `--port` (and `--https-port` with Tailscale); `ridealong` refuses the default 6086 and 6087, which the main install uses. To point an agent at it, use `RIDEALONG_NAME=dev ridealong mcp`.
+Named instances use isolated config (`~/.config/ridealong-dev`) and profile (`~/.ridealong-browser-dev`) directories and never alter `~/.local/bin` or your connected agents.
 
 ## Security
 
-Treat Ridealong as giving your agents your logged-in browser, and sign in only where you'd accept that.
+Treat Ridealong as giving your agents access to a logged-in browser, and sign in only to accounts you are comfortable delegating.
 
-- **Agents read untrusted pages**, so prompt injection is a real risk. They're told to treat page text as data, which reduces the risk but doesn't remove it. Set [site rules](#site-rules) for anything that matters.
-- **The container is locked down:** it runs as your user with a read-only filesystem, no capabilities except `SYS_CHROOT`, and no new privileges. Brave's own sandbox stays on, which is why `docker/seccomp.json` adds namespaces to Docker's default profile. A compromised page has to escape Brave's sandbox and then the container, and even then it finds only your Brave profile and shared folder.
-- **Saved passwords are stored unencrypted** in `~/.ridealong-browser`, because there's nobody at boot to unlock a keyring. Any process running as your user can read them. Keep payment and other high-value accounts out of this profile.
-- **Anyone in the `docker` group is effectively root,** and can open a shell in the container. That's true of Docker in general.
-- **The viewer has no login of its own,** except the secret link in LAN mode. The lock protects against accidents, not people.
-- **Other websites can't reach it:** the viewer refuses other origins, and any address it wasn't set up with, which stops DNS rebinding.
+- **Prompt injection:** Agents read untrusted web pages and UI text. Ridealong instructs agents to treat page content as untrusted data, which reduces risk but cannot eliminate it — add [site rules](#site-rules) for sensitive domains.
+- **Hardened container:** Runs as your unprivileged UID with a read-only root filesystem, `no-new-privileges`, and only `SYS_CHROOT` (preserving Brave's own sandbox via `docker/seccomp.json`). Even a full browser + container escape only reaches `~/.ridealong-browser` and `~/ridealong-files`.
+- **Unencrypted profile passwords:** Because no desktop keyring is unlocked at container boot, passwords saved in Brave are stored unencrypted in `~/.ridealong-browser` and readable by processes running as your user. Keep high-value and payment accounts out of this profile.
+- **Docker group trust:** Anyone in the `docker` group is effectively root on Linux and can exec into containers.
+- **Viewer access & origin protection:** The viewer has no built-in password (aside from the secret URL token in LAN mode or host bearer token), and strictly validates `Origin` and `Host` headers to block cross-site access and DNS rebinding. Always keep it on loopback, Tailscale, or behind an authenticated reverse proxy.
 
 ## License
 
-MIT. noVNC (MPL-2.0) and Inter (OFL) are included under their own licenses.
+MIT. [noVNC](https://novnc.com/) (MPL-2.0) and [Inter](https://rsms.me/inter/) (OFL) are bundled under their respective licenses.

@@ -273,15 +273,33 @@ export function createRfbFilter({
         total = 6;
         gateName = "PointerEvent";
       } else if (type === 6) {
-        // ClientCutText: 8-byte header + length.
+        // ClientCutText: 8-byte header + length. Negative signed length is RFB
+        // Extended Clipboard (absolute value is payload length in bytes).
         if (clientBuf.length < 8) break;
-        const length = clientBuf.readUInt32BE(4);
-        if (length > MAX_CUT_TEXT_BYTES) {
-          fail(new Error(`ClientCutText length ${length} exceeds ${MAX_CUT_TEXT_BYTES} bytes`));
-          return true;
+        const signedLength = clientBuf.readInt32BE(4);
+        if (signedLength < 0) {
+          const extLength = -signedLength;
+          if (signedLength === -0x80000000 || extLength > MAX_CUT_TEXT_BYTES) {
+            fail(new Error(`Extended ClientCutText length ${extLength} exceeds ${MAX_CUT_TEXT_BYTES} bytes`));
+            return true;
+          }
+          total = 8 + extLength;
+          if (clientBuf.length < total) break;
+          // Bit 24 (0x01000000) is actionCaps (capability negotiation sent by
+          // noVNC on connect); all other extended clipboard actions carry or
+          // trigger clipboard transfers and remain gated while locked.
+          const flags = extLength >= 4 ? clientBuf.readUInt32BE(8) : 0;
+          if ((flags & 0x01000000) === 0) {
+            gateName = "ClientCutText";
+          }
+        } else {
+          if (signedLength > MAX_CUT_TEXT_BYTES) {
+            fail(new Error(`ClientCutText length ${signedLength} exceeds ${MAX_CUT_TEXT_BYTES} bytes`));
+            return true;
+          }
+          total = 8 + signedLength;
+          gateName = "ClientCutText";
         }
-        total = 8 + length;
-        gateName = "ClientCutText";
       } else if (type === 150) {
         // EnableContinuousUpdates: fixed 10 bytes.
         total = 10;

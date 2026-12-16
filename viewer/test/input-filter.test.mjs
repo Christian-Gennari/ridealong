@@ -703,3 +703,51 @@ test("rejects unsupported versions and malformed handshakes cleanly", () => {
   assert.equal(authFailureErrors.length, 1);
   assert.equal(authFailure.getStats().state, "error");
 });
+
+test("RFB Extended Clipboard CAPS is forwarded while locked and PROVIDE is gated", () => {
+  // Exact Extended Clipboard CAPS frame sent by noVNC on connect:
+  // type=6, pad=0, length=-8 (0xfffffff8), flags=0x1f000001 (CAPS+formats), size=0
+  const caps = Buffer.from("BgAAAP////gfAAABAAAAAA==", "base64");
+  const providePayload = Buffer.alloc(12);
+  providePayload.writeUInt32BE(0x10000001, 0); // actionProvide | formatUtf8
+  Buffer.from("secret!!", "utf8").copy(providePayload, 4);
+  const provide = Buffer.alloc(8 + providePayload.length);
+  provide[0] = 6;
+  provide.writeInt32BE(-providePayload.length, 4);
+  providePayload.copy(provide, 8);
+
+  let allowed = false;
+  const blockedCalls = [];
+  const protocolErrors = [];
+  const filter = createRfbFilter({
+    isInputAllowed: () => allowed,
+    onBlocked: (type) => blockedCalls.push(type),
+    onProtocolError: (err) => protocolErrors.push(err),
+  });
+  complete38NoneHandshake(filter);
+
+  // Byte-at-a-time while locked: CAPS passes through, PROVIDE is blocked cleanly.
+  const locked = feedClient(filter, Buffer.concat([caps, provide, framebufferUpdateRequest()]), 1);
+  assert.equal(locked.error, null);
+  assert.deepEqual(protocolErrors, []);
+  assert.deepEqual(locked.blocked, ["ClientCutText"]);
+  assert.deepEqual(blockedCalls, ["ClientCutText"]);
+  assert.deepEqual(locked.forward, Buffer.concat([caps, framebufferUpdateRequest()]));
+
+  // When unlocked, PROVIDE is forwarded intact.
+  allowed = true;
+  const unlocked = feedClient(filter, provide, 1);
+  assert.equal(unlocked.error, null);
+  assert.deepEqual(unlocked.blocked, []);
+  assert.deepEqual(unlocked.forward, provide);
+
+  // Oversized negative length (including INT32_MIN) fails closed.
+  const huge = Buffer.alloc(8);
+  huge[0] = 6;
+  huge.writeInt32BE(-0x80000000, 4);
+  const overflow = feedClient(filter, huge);
+  assert.ok(overflow.error instanceof Error);
+  assert.match(overflow.error.message, /exceeds/);
+  assert.equal(filter.getStats().state, "error");
+});
+
