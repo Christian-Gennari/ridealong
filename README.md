@@ -276,6 +276,10 @@ cargo test --manifest-path driver/Cargo.toml --locked
 
 # Full container end-to-end smoke test (isolated instance; never touches your main install)
 node scripts/smoke.mjs
+
+# Live end-to-end checks against a running instance: session cleanup, window
+# isolation, clipboard restore, browser tabs, Unicode typing, Stop and resume
+node scripts/e2e-live.mjs        # RIDEALONG_NAME / RIDEALONG_PORT pick the instance
 ```
 
 To test a local build alongside your main Ridealong install without affecting it, use a named instance with dedicated ports:
