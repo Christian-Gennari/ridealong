@@ -146,14 +146,15 @@ test("exports all 11 action classes, three tiers and tier pause sets", () => {
   assert.equal(ACTION_CLASSES.length, 11);
   assert.equal(new Set(ACTION_CLASSES).size, 11);
 
-  assert.deepEqual(POLICY_TIERS, { STANDARD: "standard", CAREFUL: "careful", STRICT: "strict" });
-  for (const tier of ["standard", "careful", "strict"]) {
+  assert.deepEqual(POLICY_TIERS, { OFF: "off", STANDARD: "standard", CAREFUL: "careful", STRICT: "strict" });
+  for (const tier of ["off", "standard", "careful", "strict"]) {
     assert.equal(isValidStrictness(tier), true);
   }
   for (const bad of ["", "Standard", "loose", null, undefined, 3]) {
     assert.equal(isValidStrictness(bad), false);
   }
 
+  assert.deepEqual([...TIER_PAUSED_CLASSES.off], []);
   assert.deepEqual(
     [...TIER_PAUSED_CLASSES.standard].sort(),
     ["account_or_security", "destructive_command", "host_escalation", "payment", "purchase"],
@@ -841,3 +842,38 @@ test("performance sanity: 500 stage-1 classifications and evaluations stay under
   assert.ok(evalMs < 100, `500 stage-1 evaluations took ${evalMs.toFixed(2)}ms`);
   assert.equal(engine.getStats().evaluations, 500);
 });
+
+test("off tier skips approval pauses and stage-2 while keeping tutoring and custom deny rules", async () => {
+  let stage2Calls = 0;
+  const engine = createPolicyEngine({
+    strictness: "off",
+    customRules: [{ id: "deny-rm", tool: "desktop_type", textPattern: "rm -rf /", decision: "deny" }],
+    stage2Reviewer: async () => {
+      stage2Calls += 1;
+      return { decision: "pause", reason: "should not run when off" };
+    },
+  });
+
+  const buy = await engine.evaluate(purchaseContext());
+  assert.equal(buy.decision, "allow");
+  const launchTerm = await engine.evaluate({
+    tool: "desktop_launch",
+    args: { app: "xterm" },
+    app: "xterm",
+    isMutating: true,
+  });
+  assert.equal(launchTerm.decision, "allow");
+  assert.equal(stage2Calls, 0);
+
+  const tut = await engine.evaluate({ ...benignClick(), tutoring: true });
+  assert.equal(tut.decision, "deny");
+
+  const denied = await engine.evaluate({
+    tool: "desktop_type",
+    args: { text: "rm -rf /" },
+    app: "Terminal",
+    isMutating: true,
+  });
+  assert.equal(denied.decision, "deny");
+});
+

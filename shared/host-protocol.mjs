@@ -18,6 +18,7 @@ export const RECLAIM_MODE = Object.freeze({
 });
 
 export const STRICTNESS = Object.freeze({
+  OFF: "off",
   STANDARD: "standard",
   CAREFUL: "careful",
   STRICT: "strict",

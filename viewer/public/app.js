@@ -529,12 +529,13 @@ $("skill-form").addEventListener("submit", async (e) => {
 $("skill-cancel").addEventListener("click", () => { resetSkillForm(); setSkillsStatus(""); });
 
 const STRICTNESS_HINTS = {
+  off: "No approval pauses. Site rules, Control mode, Tutoring and Stop still apply.",
   standard: "Pauses purchases, payments, destructive commands, security settings and host escalation.",
   careful: "Also pauses external sends, file deletes, package installs and privileged commands.",
   strict: "Pauses every consequential action, broad app launches and all host-mode mutations.",
 };
 const renderStrictness = () => {
-  const current = view?.strictness ?? "standard";
+  const current = view?.strictness ?? "off";
   document.querySelectorAll("[data-strictness]").forEach((b) => {
     b.setAttribute("aria-checked", String(b.dataset.strictness === current));
   });

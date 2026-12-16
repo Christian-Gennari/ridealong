@@ -19,6 +19,7 @@ export const ACTION_CLASSES = Object.freeze([
 const ACTION_CLASS_SET = new Set(ACTION_CLASSES);
 
 export const POLICY_TIERS = Object.freeze({
+  OFF: "off",
   STANDARD: "standard",
   CAREFUL: "careful",
   STRICT: "strict",
@@ -44,6 +45,7 @@ const CAREFUL_ADDED = Object.freeze([
 ]);
 
 export const TIER_PAUSED_CLASSES = Object.freeze({
+  off: new Set(),
   standard: new Set(STANDARD_PAUSED),
   careful: new Set([...STANDARD_PAUSED, ...CAREFUL_ADDED]),
   strict: new Set([...ACTION_CLASSES, "desktop_launch", "host_mutating"]),
@@ -1058,11 +1060,13 @@ export function createPolicyEngine({
     }
 
     // Stage 1 allows.
-    if (typeof stage2Reviewer !== "function") {
+    if (tier === POLICY_TIERS.OFF || typeof stage2Reviewer !== "function") {
       stats.allows += 1;
       return makeResult({
         decision: "allow",
-        reason: "No consequential action class requires approval under the active policy tier.",
+        reason: tier === POLICY_TIERS.OFF
+          ? "Policy approval pauses are turned off."
+          : "No consequential action class requires approval under the active policy tier.",
         classes,
         primaryClass,
         signature,

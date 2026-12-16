@@ -76,7 +76,7 @@ const INITIAL_STRICTNESS = (() => {
   if (persisted) return persisted;
   const raw = String(process.env.RIDEALONG_STRICTNESS || process.env.HOST_STRICTNESS || "").trim();
   if (isValidStrictness(raw)) return raw;
-  return HOST_MODE ? "strict" : "standard";
+  return HOST_MODE ? "strict" : "off";
 })();
 const state = {
   mode: "auto",

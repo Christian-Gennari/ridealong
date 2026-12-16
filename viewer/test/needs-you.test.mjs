@@ -102,14 +102,14 @@ const openEvents = (base) => {
 test("strictness endpoints validate tiers, update gate/view/health and persist across restarts", async (t) => {
   const first = await start(16401);
   const a = api(first.base);
-  assert.equal((await a.call("/api/strictness")).strictness, "standard");
-  assert.equal((await a.view()).strictness, "standard");
-  assert.equal((await a.call("/api/gate")).strictness, "standard");
-  assert.equal((await a.call("/api/health")).strictness, "standard");
+  assert.equal((await a.call("/api/strictness")).strictness, "off");
+  assert.equal((await a.view()).strictness, "off");
+  assert.equal((await a.call("/api/gate")).strictness, "off");
+  assert.equal((await a.call("/api/health")).strictness, "off");
 
   const bad = await a.call("/api/strictness", { strictness: "yolo" });
   assert.equal(bad.status, 400);
-  assert.equal((await a.call("/api/strictness")).strictness, "standard");
+  assert.equal((await a.call("/api/strictness")).strictness, "off");
 
   const events = openEvents(first.base);
   t.after(() => events.close());
@@ -134,6 +134,7 @@ test("strictness endpoints validate tiers, update gate/view/health and persist a
   assert.equal((await b.call("/api/gate")).strictness, "careful");
   assert.equal((await b.call("/api/health")).strictness, "careful");
   assert.equal((await b.call("/api/strictness", { strictness: "strict" })).strictness, "strict");
+  assert.equal((await b.call("/api/strictness", { strictness: "off" })).strictness, "off");
   assert.equal((await b.call("/api/strictness", { strictness: "" })).status, 400);
 
   const host = await start(16402, { HOST_MODE: "1" });

@@ -233,6 +233,7 @@ test("desktop_actions runs a safe batch with lease and refuses a blocked consequ
   assert.equal(batch.params.actions[2].key, "enter");
 
   const beforeBlocked = batchCalls().length;
+  await bridge.viewer.call("/api/strictness", { strictness: "standard" });
   const blockedPromise = bridge.call("desktop_actions", {
     actions: [
       { type: "click", x: 1, y: 2 },

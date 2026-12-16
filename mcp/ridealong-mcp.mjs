@@ -102,7 +102,7 @@ const DESKTOP_SOCK = process.env.RIDEALONG_DESKTOP_SOCK
 const POLICY_STRICTNESS = (() => {
   const raw = String(process.env.RIDEALONG_STRICTNESS || "").trim();
   if (isValidStrictness(raw)) return raw;
-  return HOST_MODE ? "strict" : "standard";
+  return HOST_MODE ? "strict" : "off";
 })();
 const policyEngine = createPolicyEngine({
   strictness: POLICY_STRICTNESS,
