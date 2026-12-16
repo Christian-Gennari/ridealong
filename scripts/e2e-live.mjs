@@ -47,12 +47,12 @@ async function waitClean(tag, ms = 20000) {
   return false;
 }
 
-async function scenario(label, endHow, launchArgs, { expectStarted = false } = {}) {
+async function scenario(label, endHow, launchArgs, { expectStarted = false, liveMs = 1500 } = {}) {
   const tag = `e2e${label}${Date.now() % 100000}`;
   const c = new Client('E2E-' + label); await c.init();
   const l = await c.call('desktop_launch', launchArgs(tag));
   if (l.isError) { check(`${label}: launch`, false, JSON.stringify(l.j)); return; }
-  await sleep(1500);
+  await sleep(liveMs);
   const before = leftovers(tag);
   if (expectStarted) check(`${label}: started`, Boolean(before.trim()), before);
   const home = l.j.home;
@@ -86,6 +86,8 @@ for (const [app, extraArgs] of [
   await scenario(`${app}-graceful`, 'close', launch, { expectStarted: true });
   await scenario(`${app}-kill9`, 'kill9', launch, { expectStarted: true });
 }
+// Outlive the viewer's 10 s heartbeat, which once emptied the session's cleanup ledger.
+await scenario('mousepad-after-heartbeat', 'close', appLaunch('mousepad', () => []), { expectStarted: true, liveMs: 13000 });
 
 // Two concurrent sessions each launching mousepad get their own window and process.
 {
