@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, MapState, PropMode, WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
+    ImageFormat, MapState, PropMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -26,11 +27,11 @@ mod mask;
 mod overlay_wayland;
 
 use mask::{
-    dirty_regions, render_overlay_rgba, render_presence_rgba, render_scene_rgba_with_options,
-    Annotation, AnnotationKind, ControlBarState, OverlayCursor, OverlayState, OverlayStatus,
-    PresenceAction, PresenceMode, PresenceRippleFrame, PresenceScene, PresenceState,
-    SceneRenderOptions, MAX_PRESENCE_AGENT_CHARS, MAX_PRESENCE_LABEL_CHARS, PRESENCE_IDLE_MS,
-    PRESENCE_PILL_HEIGHT, PRESENCE_RIPPLE_MS, PRESENCE_STATUS_MS,
+    dirty_regions, opaque_bounding_rects, render_overlay_rgba, render_presence_rgba,
+    render_scene_rgba_with_options, Annotation, AnnotationKind, ControlBarState, OverlayCursor,
+    OverlayState, OverlayStatus, PresenceAction, PresenceMode, PresenceRippleFrame, PresenceScene,
+    PresenceState, SceneRenderOptions, MAX_PRESENCE_AGENT_CHARS, MAX_PRESENCE_LABEL_CHARS,
+    PRESENCE_IDLE_MS, PRESENCE_PILL_HEIGHT, PRESENCE_RIPPLE_MS, PRESENCE_STATUS_MS,
 };
 use overlay_wayland::{
     wayland_layer_shell_supported, wayland_layer_shell_supported_with_extension,
@@ -526,6 +527,72 @@ fn render_presence_smoke_glow_pill_ripple_and_fallback_border() {
 }
 
 #[test]
+fn presence_fallback_ripple_is_a_hollow_ring_in_mask_and_rgba() {
+    let width = 640u32;
+    let height = 360u32;
+    let cx = 320i32;
+    let cy = 200i32;
+    for step in 0..=10 {
+        let progress = step as f32 / 10.0;
+        let scene = PresenceScene {
+            visible: true,
+            agent: "Claude".to_string(),
+            label: "Clicking on the desktop".to_string(),
+            opacity: 1.0,
+            ripple: Some(PresenceRippleFrame { x: cx, y: cy, progress }),
+        };
+        for composited in [false, true] {
+            let rgba = render_presence_rgba(width, height, &scene, composited, 12);
+            // The ripple interior is transparent; only the ring pixels are
+            // drawn. With a non-composited root visual (BGRX), opaque interior
+            // pixels would show as a dark disc.
+            for dy in -4..=4 {
+                for dx in -4..=4 {
+                    let pixel = pixel_at(&rgba, width, (cx + dx) as u32, (cy + dy) as u32);
+                    assert_eq!(
+                        pixel[3], 0,
+                        "ripple interior alpha at progress {progress} composited={composited} ({dx},{dy}): {pixel:?}"
+                    );
+                }
+            }
+            let rects = opaque_bounding_rects(width, height, &rgba);
+            assert!(!rects.is_empty());
+            let covers_center = rects.iter().any(|rect| {
+                cx >= rect.x
+                    && cx < rect.x + rect.width as i32
+                    && cy >= rect.y
+                    && cy < rect.y + rect.height as i32
+            });
+            assert!(
+                !covers_center,
+                "ripple mask must not include the interior at progress {progress} composited={composited}"
+            );
+            let ring_accent = count_color_pixels(&rgba, |r, g, b, a| {
+                a > 0 && r < 80 && (80..190).contains(&g) && b > 180
+            });
+            assert!(ring_accent > 20, "ripple ring missing at progress {progress}");
+        }
+    }
+}
+
+#[test]
+fn presence_repeated_triggers_keep_scene_alive_without_revealing_gaps() {
+    let start = Instant::now();
+    let mut state = PresenceState::new();
+    let first = PresenceAction::new("Claude", "First", Some((100, 100)), true);
+    state.trigger(first, start);
+    let second_at = start + Duration::from_millis(PRESENCE_STATUS_MS - 100);
+    let second = PresenceAction::new("Claude", "Second", Some((120, 120)), true);
+    state.trigger(second, second_at);
+    assert!(state.scene(second_at + Duration::from_millis(100)).visible);
+    assert_eq!(state.scene(second_at + Duration::from_millis(100)).label, "Second");
+    // The old deadline passed, but the new action keeps presence visible.
+    assert!(state.scene(start + Duration::from_millis(PRESENCE_STATUS_MS + 100)).visible);
+    assert!(state.scene(second_at + Duration::from_millis(PRESENCE_STATUS_MS - 1)).visible);
+    assert!(state.scene(second_at + Duration::from_millis(PRESENCE_STATUS_MS)).is_empty());
+}
+
+#[test]
 fn capture_sync_barrier_rejects_stale_frames_and_accepts_newer() {
     let mut barrier = CaptureSyncBarrier::new();
     assert!(barrier.check_frame(0));
@@ -684,9 +751,11 @@ fn start_xvfb() -> Option<XvfbGuard> {
     if !command_exists("Xvfb") {
         return None;
     }
-    let start = 98u32;
-    for offset in 0..80u32 {
-        let number = start + ((std::process::id() + offset * 7) % 60) + offset;
+    static XVFB_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = XVFB_COUNTER.fetch_add(1, Ordering::SeqCst) as u32;
+    let start = 120u32 + ((std::process::id() + sequence * 17) % 70);
+    for offset in 0..20u32 {
+        let number = start + offset;
         let display = format!(":{number}");
         let socket_path = format!("/tmp/.X11-unix/X{number}");
         let lock_path = format!("/tmp/.X{number}-lock");
@@ -1433,4 +1502,269 @@ fn x11_presence_rpc_renders_hides_for_capture_and_idles() {
     let (_, _, rgba_idle) =
         decode_png_rgba(idle_shot["dataBase64"].as_str().expect("base64"));
     assert_eq!(count_color_pixels(&rgba_idle, accent), 0);
+}
+
+fn root_get_image(
+    conn: &RustConnection,
+    root: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let reply = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            root,
+            0,
+            0,
+            width as u16,
+            height as u16,
+            !0,
+        )
+        .expect("get_image request")
+        .reply()
+        .expect("get_image reply");
+    reply.data
+}
+
+fn bgrx_pixel(data: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+    let index = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    (data[index + 2], data[index + 1], data[index])
+}
+
+fn accent_pixel_count(data: &[u8]) -> usize {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| {
+            let (r, g, b) = (pixel[2], pixel[1], pixel[0]);
+            r < 80 && (80..190).contains(&g) && b > 180
+        })
+        .count()
+}
+
+#[test]
+fn x11_presence_first_show_root_capture_hollow_ripple_no_flicker_and_idle_timing() {
+    let Some(xvfb) = start_xvfb() else {
+        eprintln!("skipping Xvfb presence root-capture test: Xvfb is not available in PATH");
+        return;
+    };
+    let dir = TestDir::new("presence-root");
+    let socket_path = dir.join("desktop.sock");
+    let child = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--display")
+        .arg(&xvfb.display)
+        .arg("--backend")
+        .arg("auto")
+        .env("RIDEALONG_PRESENCE", "full")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/tmp/ridealong-test-no-session-bus",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ridealong-desktop serve");
+    let mut _server = ChildGuard::new(child);
+    let mut client = RpcClient::connect(&socket_path);
+
+    let capabilities = client.result("capabilities", None);
+    assert_eq!(capabilities["backend"], "x11");
+    assert_eq!(capabilities["presence"], "full");
+    let width = capabilities["width"].as_u64().expect("width") as u32;
+    let height = capabilities["height"].as_u64().expect("height") as u32;
+
+    // Capture the root window from a separate X11 connection, outside the
+    // driver. Use a bright solid root background so an opaque ripple interior
+    // would be obvious.
+    let (xconn, screen_num) = x11rb::connect(Some(&xvfb.display)).expect("connect test X11");
+    let screen = xconn.setup().roots[screen_num].clone();
+    let root = screen.root;
+    xconn
+        .change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().background_pixel(screen.white_pixel),
+        )
+        .expect("set root background")
+        .check()
+        .expect("set root background");
+    xconn
+        .clear_area(false, root, 0, 0, width as u16, height as u16)
+        .expect("clear root")
+        .check()
+        .expect("clear root");
+    xconn.sync().expect("sync root");
+    let baseline = root_get_image(&xconn, root, width, height);
+    let click_x = width / 2;
+    let click_y = height / 2;
+    let background = bgrx_pixel(&baseline, width, click_x, click_y);
+    assert_ne!(background, (10, 132, 255), "root background must differ from accent");
+
+    // One presence RPC must show glow + pill promptly (<100 ms), drawn on the
+    // root window (not just in the driver's own capture).
+    let started = Instant::now();
+    let presence = client.result(
+        "overlay_presence",
+        Some(json!({
+            "sessionId": "s1",
+            "agent": "Claude",
+            "action": "Clicking on the desktop",
+            "x": click_x,
+            "y": click_y,
+            "ripple": true
+        })),
+    );
+    assert_eq!(presence["ok"], true);
+    assert_eq!(presence["active"], true);
+    let deadline = started + Duration::from_secs(1);
+    let mut first_seen = None;
+    let mut first_frame = Vec::new();
+    while Instant::now() < deadline {
+        let frame = root_get_image(&xconn, root, width, height);
+        if accent_pixel_count(&frame) > 500 {
+            first_seen = Some(started.elapsed());
+            first_frame = frame;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let elapsed = first_seen.expect("first presence show never appeared on the root window");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "presence first show took {elapsed:?}"
+    );
+
+    // Fallback (non-composited) glow border and pill are drawn.
+    let border = bgrx_pixel(&first_frame, width, width / 2, 1);
+    assert!(
+        border.0 < 80 && (80..190).contains(&border.1) && border.2 > 180,
+        "expected accent glow border pixel at top edge, got {border:?}"
+    );
+    let pill_dark = first_frame
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[2] == 16 && pixel[1] == 18 && pixel[0] == 24)
+        .count();
+    assert!(pill_dark > 200, "expected dark presence pill pixels, got {pill_dark}");
+
+    // The click ripple is a hollow ring: ring pixels exist around the click
+    // point while its interior equals the underlying root background.
+    let mut ring_pixels = 0usize;
+    for y in click_y.saturating_sub(48)..(click_y + 48).min(height) {
+        for x in click_x.saturating_sub(48)..(click_x + 48).min(width) {
+            let pixel = bgrx_pixel(&first_frame, width, x, y);
+            if pixel.0 < 80 && (80..190).contains(&pixel.1) && pixel.2 > 180 {
+                ring_pixels += 1;
+            }
+        }
+    }
+    assert!(ring_pixels > 10, "click ripple ring missing (pixels: {ring_pixels})");
+    for dy in [-4i32, -2, 0, 2, 4] {
+        for dx in [-4i32, -2, 0, 2, 4] {
+            let x = (click_x as i32 + dx) as u32;
+            let y = (click_y as i32 + dy) as u32;
+            assert_eq!(
+                bgrx_pixel(&first_frame, width, x, y),
+                background,
+                "ripple interior pixel ({x},{y}) must equal the root background"
+            );
+        }
+    }
+
+    // Repeated actions keep the same overlay window mapped; no unmap/map
+    // flicker between them.
+    let status = client.result("overlay_status", None);
+    let overlay_window = status["windowId"].as_u64().expect("overlay window id") as u32;
+    assert!(x11_overlay_window_viewable(&xvfb.display, overlay_window));
+    xconn
+        .change_window_attributes(
+            overlay_window,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .expect("select StructureNotify on overlay")
+        .check()
+        .expect("select StructureNotify on overlay");
+    let mut last_action_at = Instant::now();
+    for step in 0..5 {
+        let response = client.result(
+            "overlay_presence",
+            Some(json!({
+                "sessionId": "s1",
+                "agent": "Claude",
+                "action": format!("Action {step}"),
+                "x": click_x + step * 4,
+                "y": click_y,
+                "ripple": true
+            })),
+        );
+        assert_eq!(response["ok"], true);
+        last_action_at = Instant::now();
+        let until = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < until {
+            let attrs = xconn
+                .get_window_attributes(overlay_window)
+                .expect("overlay attributes request")
+                .reply()
+                .expect("overlay attributes reply");
+            assert_eq!(
+                attrs.map_state,
+                MapState::VIEWABLE,
+                "overlay unmapped during repeated presence actions"
+            );
+            while let Some(event) = xconn.poll_for_event().expect("poll overlay events") {
+                match event {
+                    Event::MapNotify(event) if event.window == overlay_window => {
+                        panic!("overlay was remapped during repeated presence actions")
+                    }
+                    Event::UnmapNotify(event) if event.window == overlay_window => {
+                        panic!("overlay was unmapped during repeated presence actions")
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status = client.result("overlay_status", None);
+        assert_eq!(
+            status["windowId"].as_u64(),
+            Some(overlay_window as u64),
+            "overlay window id changed between repeated actions"
+        );
+    }
+
+    // Presence stays visible for ~1.5 s after the last action, then hides by
+    // ~2 s.
+    let visible_check = last_action_at + Duration::from_millis(1000);
+    if Instant::now() < visible_check {
+        thread::sleep(visible_check - Instant::now());
+    }
+    let frame = root_get_image(&xconn, root, width, height);
+    assert!(
+        accent_pixel_count(&frame) > 500,
+        "presence should still be visible ~1 s after the last action"
+    );
+    let hidden = loop {
+        let elapsed = last_action_at.elapsed();
+        let frame = root_get_image(&xconn, root, width, height);
+        if accent_pixel_count(&frame) == 0 {
+            break elapsed;
+        }
+        if elapsed > Duration::from_millis(2300) {
+            panic!("presence did not hide after idle timeout");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        hidden >= Duration::from_millis(1300),
+        "presence hid too early after the last action: {hidden:?}"
+    );
+    assert!(
+        hidden <= Duration::from_millis(2100),
+        "presence stayed too long after the last action: {hidden:?}"
+    );
+    assert!(!x11_overlay_window_exists(&xvfb.display, overlay_window));
 }

@@ -546,6 +546,16 @@ impl OverlayManager {
         }
     }
 
+    /// Service X events for the live overlay window (for example redraw a
+    /// cached frame after an Expose) without changing overlay state.
+    pub fn service_events(&mut self) {
+        if let Some(overlay) = self.x11.as_mut() {
+            if let Err(error) = overlay.service_expose() {
+                self.x11_error = Some(error.message().to_string());
+            }
+        }
+    }
+
     pub fn begin_capture(&mut self) -> CaptureGuard<'_> {
         self.state.begin_capture();
         if let Some(overlay) = self.x11.as_mut() {

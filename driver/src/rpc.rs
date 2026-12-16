@@ -181,6 +181,7 @@ impl Shared {
 }
 
 fn spawn_presence_worker(shared: Arc<Shared>, receiver: Receiver<PresenceCommand>) {
+    crate::overlay::mask::warm_presence_font();
     thread::spawn(move || {
         let mut state = PresenceState::new();
         let mut active_session: Option<String> = None;
@@ -189,14 +190,25 @@ fn spawn_presence_worker(shared: Arc<Shared>, receiver: Receiver<PresenceCommand
             let now = Instant::now();
             state.tick(now);
             let scene = state.scene(now);
+            let mut retry_scene = false;
             if scene != last_scene {
-                {
+                let applied = {
                     let mut overlay = lock_overlay(&shared);
-                    let _ = overlay.set_presence_scene(scene.clone());
+                    overlay.set_presence_scene(scene.clone())
+                };
+                if applied.is_ok() {
+                    last_scene = scene;
+                } else {
+                    // Keep last_scene unchanged and retry soon, so a transient
+                    // overlay creation/draw failure does not swallow the show.
+                    retry_scene = true;
                 }
-                last_scene = scene;
             }
-            let deadline = state.next_deadline(Instant::now());
+            let deadline = if retry_scene {
+                Some(Instant::now() + Duration::from_millis(50))
+            } else {
+                state.next_deadline(Instant::now())
+            };
             let first = match deadline {
                 Some(deadline) => {
                     let wait = deadline.saturating_duration_since(Instant::now());
@@ -335,6 +347,7 @@ impl Shared {
             let _ = perform_releases(&mut x11, &releases);
         }
         let mut overlay = lock_overlay(self);
+        overlay.service_events();
         let _ = overlay.prune_expired(now);
     }
 
