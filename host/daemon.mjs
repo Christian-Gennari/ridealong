@@ -20,6 +20,7 @@ import { ensureHostToken, loadHostConfig, normalizeHostConfig, probeHostEnvironm
 import { createHostSessionAdapter } from "./containment.mjs";
 import { createSystemdContainment } from "./systemd.mjs";
 import { createHostViewerBridge } from "./viewer-bridge.mjs";
+import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const REQUIRED_LOOPBACK_HOST = "127.0.0.1";
@@ -90,6 +91,7 @@ export function createHostDaemon(options = {}) {
   if (options.reclaim !== undefined) overrides.reclaim = options.reclaim;
   if (options.uinputEnabled !== undefined) overrides.uinputEnabled = Boolean(options.uinputEnabled);
   const config = normalizeHostConfig({ ...loaded, ...overrides });
+  const presence = normalizePresenceMode(env.RIDEALONG_PRESENCE ?? config.presence, { hostMode: true });
 
   const bindHost = config.bindHost || REQUIRED_LOOPBACK_HOST;
   const desiredPort = parsePort(options.port ?? config.port, HOST_DEFAULTS.port);
@@ -257,7 +259,12 @@ export function createHostDaemon(options = {}) {
     if (driverInjected || options.spawnDriver === false || driverChild) return;
     try {
       const child = spawn(desktopBin, ["serve", "--host-mode"], {
-        env: { ...process.env, ...(options.driverEnv || {}), RIDEALONG_DESKTOP_SOCK: desktopSock },
+        env: {
+          ...process.env,
+          ...(options.driverEnv || {}),
+          RIDEALONG_DESKTOP_SOCK: desktopSock,
+          RIDEALONG_PRESENCE: presence,
+        },
         shell: false,
         stdio: ["ignore", "ignore", "pipe"],
       });

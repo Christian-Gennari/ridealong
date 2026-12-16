@@ -591,7 +591,7 @@ fn unified_capability_contract_across_linux_macos_windows() {
     assert_eq!(windows["uac"]["driver_elevated"], false);
 
     for descriptor in [&linux, &macos, &windows] {
-        assert!(descriptor["backend"].as_str().unwrap().len() > 0);
+        assert!(!descriptor["backend"].as_str().unwrap().is_empty());
         assert!(descriptor["limitations"]
             .as_array()
             .unwrap()

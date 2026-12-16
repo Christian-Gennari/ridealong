@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import webpush from "web-push";
 import { WebSocketServer } from "ws";
 import { createDesktopClient } from "../desktop/client.mjs";
+import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 import { createLedgerStore } from "../shared/ledger.mjs";
 import { isValidStrictness } from "../shared/policy.mjs";
 import {
@@ -44,6 +45,7 @@ const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
 const HOST_MODE = process.env.HOST_MODE === "1" || process.env.RIDEALONG_MODE === "host";
+const PRESENCE = normalizePresenceMode(process.env.RIDEALONG_PRESENCE, { hostMode: HOST_MODE });
 const strictnessFile = (() => {
   if (process.env.RIDEALONG_STRICTNESS_FILE) return process.env.RIDEALONG_STRICTNESS_FILE;
   const dirs = [
@@ -645,6 +647,7 @@ const view = () => {
     turnHere: state.turns[0]?.session === followed,
     activity: state.activity, locked: locked(), paused: !canAct() || pauseActive(),
     hostMode: HOST_MODE,
+    presence: PRESENCE,
     humanActive: state.humanActive,
     humanReason: state.humanReason,
     panicActive: state.panicActive,
@@ -842,6 +845,7 @@ const api = {
       cleanupIncidents,
       blockedInputCount,
       hostMode: HOST_MODE,
+      presence: PRESENCE,
       humanActive: state.humanActive,
       humanReason: state.humanReason,
       panicActive: state.panicActive,

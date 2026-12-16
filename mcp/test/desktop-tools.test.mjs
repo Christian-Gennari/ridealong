@@ -63,7 +63,7 @@ const startFakeViewer = async (events) => {
         res.end(JSON.stringify(obj));
       };
       if (fullPath === "/api/session") {
-        const id = `s${++nextSession}`;
+        const id = `s${++nextSession}-${process.pid}`;
         sessionIds.push(id);
         return send({ id, label: parsedBody?.label || "Claude" });
       }
@@ -295,7 +295,7 @@ test("desktop tools route without a Brave tab, respect control pause and pass th
   const clickCall = bridge.driver.calls.find((call) => call.method === "click");
   assert.equal(clickCall.params.x, 40);
   assert.equal(clickCall.params.y, 50);
-  assert.equal(clickCall.params.sessionId, "s1");
+  assert.equal(clickCall.params.sessionId, bridge.viewer.sessionIds[0]);
   assert.equal(clickCall.params.leaseToken, "lease-test-123");
   assert.ok(bridge.viewer.seen.some((entry) => entry.path === "/api/activity"), "activity was reported");
 
@@ -316,10 +316,10 @@ test("desktop mutating tool with screenshot:true returns action and image in the
   assert.equal(image.mimeType, "image/png");
   const screenshotCall = bridge.driver.calls.find((call) => call.method === "screenshot");
   assert.ok(screenshotCall);
-  assert.equal(screenshotCall.params.sessionId, "s1");
+  assert.equal(screenshotCall.params.sessionId, bridge.viewer.sessionIds[0]);
   const waitCall = bridge.driver.calls.find((call) => call.method === "wait_for_change");
   assert.ok(waitCall);
-  assert.equal(waitCall.params.sessionId, "s1");
+  assert.equal(waitCall.params.sessionId, bridge.viewer.sessionIds[0]);
   assert.equal(waitCall.params.timeoutMs, 50);
 });
 

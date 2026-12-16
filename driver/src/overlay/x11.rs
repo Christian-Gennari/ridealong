@@ -28,7 +28,8 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::session::DriverError;
 
 use super::mask::{
-    render_scene_rgba, Annotation, ControlBarState, OverlayCursor, OverlayStatus,
+    render_scene_rgba_with_options, Annotation, ControlBarState, OverlayCursor, OverlayStatus,
+    PresenceScene, SceneRenderOptions, PRESENCE_PILL_TOP,
 };
 
 fn overlay_error(context: &str, error: impl std::fmt::Display) -> DriverError {
@@ -56,6 +57,7 @@ pub struct X11Overlay {
     destroyed: bool,
     last_data: Option<Vec<u8>>,
     last_rects: Vec<Rectangle>,
+    pill_top: i32,
 }
 
 impl X11Overlay {
@@ -169,6 +171,7 @@ impl X11Overlay {
             .map_err(|error| overlay_error("create gc", error))?;
 
         configure_window_properties(&conn, window, root, root_depth, width, height)?;
+        let pill_top = detect_pill_top(&conn, root);
 
         // Critical click-through invariant: EMPTY XShape input region.
         conn.shape_rectangles(
@@ -216,6 +219,7 @@ impl X11Overlay {
             destroyed: false,
             last_data: None,
             last_rects: Vec::new(),
+            pill_top,
         })
     }
 
@@ -266,24 +270,31 @@ impl X11Overlay {
         cursor: Option<&OverlayCursor>,
         status: Option<&OverlayStatus>,
         bar: Option<&ControlBarState>,
+        presence: Option<&PresenceScene>,
     ) -> Result<(), DriverError> {
         if self.destroyed {
             return Err(overlay_error("show", "overlay window was destroyed"));
         }
-        let rgba = render_scene_rgba(
+        let rgba = render_scene_rgba_with_options(
             self.width,
             self.height,
             annotations,
             cursor,
             status,
             bar,
+            &SceneRenderOptions {
+                presence,
+                composited: self.argb,
+                pill_top: self.pill_top,
+            },
         );
         let rects = bounding_rects_from_rgba(self.width, self.height, &rgba);
         let data = self.encode_rgba_for_server(&rgba)?;
         let has_content = !annotations.is_empty()
             || cursor.map(|cursor| cursor.visible).unwrap_or(false)
             || status.map(|status| status.visible).unwrap_or(false)
-            || bar.map(|bar| bar.visible).unwrap_or(false);
+            || bar.map(|bar| bar.visible).unwrap_or(false)
+            || presence.map(|presence| !presence.is_empty()).unwrap_or(false);
         self.has_content = has_content;
 
         self.apply_shape_rects(SK::BOUNDING, &rects)?;
@@ -689,6 +700,47 @@ fn configure_window_properties(
     .map_err(|error| overlay_error("_NET_WM_STATE", error))?;
 
     Ok(())
+}
+
+/// Top edge for the presence pill. Uses _NET_WORKAREA when a panel reserves
+/// space at the top of the screen; otherwise 12 px from the screen top.
+fn detect_pill_top(conn: &RustConnection, root: Window) -> i32 {
+    let Ok(cookie) = conn.intern_atom(false, b"_NET_WORKAREA") else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(cookie) = conn.get_property(
+        false,
+        root,
+        reply.atom,
+        AtomEnum::CARDINAL,
+        0,
+        4,
+    ) else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(property) = cookie.reply() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Some(values) = property.value32() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let mut values = values;
+    let x = values.next().unwrap_or(0) as i64;
+    let y = values.next().unwrap_or(0) as i64;
+    let width = values.next().unwrap_or(0) as i64;
+    let height = values.next().unwrap_or(0) as i64;
+    if x < 0 || y <= 0 || width <= 0 || height <= 0 || y > i32::MAX as i64 {
+        return PRESENCE_PILL_TOP;
+    }
+    let top = y + 8;
+    if top > i32::MAX as i64 {
+        PRESENCE_PILL_TOP
+    } else {
+        top as i32
+    }
 }
 
 fn find_argb_visual(screen: &x11rb::protocol::xproto::Screen) -> Option<u32> {

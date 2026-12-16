@@ -34,7 +34,8 @@ function makeDriver() {
   const calls = [];
   const driver = {
     request(method, params) {
-      calls.push({ method, params });
+      // Presence pill updates are cosmetic and fire-and-forget; leave them out of the counts.
+      if (method !== "overlay_presence") calls.push({ method, params });
       if (method === "screenshot") return { data: "aGVsbG8=", width: 1, height: 1, mimeType: "image/png" };
       return { ok: true, method, params };
     },

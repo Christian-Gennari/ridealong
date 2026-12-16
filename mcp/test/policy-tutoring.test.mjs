@@ -55,7 +55,7 @@ const startFakeViewer = async (events) => {
         res.end(JSON.stringify(obj));
       };
       if (fullPath === "/api/session") {
-        return send({ id: `s${++nextSession}`, label: parsedBody?.label || "Claude" });
+        return send({ id: `s${++nextSession}-${process.pid}`, label: parsedBody?.label || "Claude" });
       }
       if (fullPath === "/api/gate") {
         return send({ go: true, leaseToken: "lease-1", strictness: gateStrictness });
@@ -354,8 +354,8 @@ test("desktop_stop releases input, clears overlay and triggers viewer panic; ses
   assert.equal(stoppedJson.stopped, true);
   assert.equal(stoppedJson.releasedInput, true);
   assert.equal(stoppedJson.clearedOverlay, true);
-  assert.equal(bridge.driver.calls.find((entry) => entry.method === "release_input").params.sessionId, "s1");
-  assert.equal(bridge.driver.calls.find((entry) => entry.method === "overlay_clear").params.sessionId, "s1");
+  assert.equal(bridge.driver.calls.find((entry) => entry.method === "release_input").params.sessionId, `s1-${process.pid}`);
+  assert.equal(bridge.driver.calls.find((entry) => entry.method === "overlay_clear").params.sessionId, `s1-${process.pid}`);
   await waitFor(
     () => bridge.viewer.seen.some((entry) => entry.path === "/api/panic" && entry.body?.reason === "wrong window"),
     3000,
@@ -364,7 +364,7 @@ test("desktop_stop releases input, clears overlay and triggers viewer panic; ses
 
   bridge.child.stdin.end();
   await waitFor(
-    () => bridge.viewer.seen.some((entry) => entry.path === "/api/session/end" && entry.body?.id === "s1"),
+    () => bridge.viewer.seen.some((entry) => entry.path === "/api/session/end" && entry.body?.id === `s1-${process.pid}`),
     5000,
     "session end",
   );
@@ -386,7 +386,7 @@ test("approval cache clears when the session is released", async (t) => {
   assert.equal(bridge.driver.calls.filter((entry) => entry.method === "type_text").length, 1);
 
   await waitFor(
-    () => bridge.viewer.seen.some((entry) => entry.path === "/api/session/end" && entry.body?.id === "s1"),
+    () => bridge.viewer.seen.some((entry) => entry.path === "/api/session/end" && entry.body?.id === `s1-${process.pid}`),
     5000,
     "idle release session end",
   );
@@ -394,7 +394,7 @@ test("approval cache clears when the session is released", async (t) => {
   const afterRelease = bridge.call("desktop_type", args);
   await waitFor(() => bridge.viewer.turnPosts().length === 2, 3000, "new turn after release");
   const secondTurn = bridge.viewer.turnPosts()[1];
-  assert.notEqual(secondTurn.body.session, "s1", "next call registers a new session");
+  assert.notEqual(secondTurn.body.session, `s1-${process.pid}`, "next call registers a new session");
   bridge.viewer.answerTurn([...bridge.viewer.turns.keys()][1], "allow");
   const second = await afterRelease;
   assert.equal(second.result.isError, undefined, JSON.stringify(second));

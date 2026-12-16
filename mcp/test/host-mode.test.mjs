@@ -53,7 +53,7 @@ const startFakeHost = async () => {
         res.end(JSON.stringify(obj));
       };
       if (fullPath === "/api/session") {
-        const id = `s${++nextSession}`;
+        const id = `s${++nextSession}-${process.pid}`;
         return send(200, { id, label: parsed?.label || "Claude" });
       }
       if (fullPath === "/api/gate") {
@@ -249,5 +249,5 @@ test("host mode lists desktop tools without CDP, routes to host daemon with Bear
   ), 3000, "host session cleanup");
   const end = bridge.host.seen.find((entry) => entry.path === "/api/session/end");
   assert.equal(end.headers.authorization, "Bearer host-secret");
-  assert.equal(end.body.id, "s1");
+  assert.equal(end.body.id, `s1-${process.pid}`);
 });

@@ -129,6 +129,34 @@ const SETTLE_MAX_MS = 600;
 const SETTLE_QUIET_MS = 120;
 const SETTLE_POLL_MS = 25;
 
+const presenceShort = (value, limit = 28) => {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+};
+
+// Short human labels for the host/container presence pill. Never put typed
+// text, clipboard contents or other user data in these strings.
+export const DESKTOP_PRESENCE_LABELS = Object.freeze({
+  desktop_click: (args) => {
+    if (Number(args?.clickCount) === 2) return "Double-clicking on the desktop";
+    if (args?.button === "right") return "Right-clicking on the desktop";
+    return "Clicking on the desktop";
+  },
+  desktop_double_click: () => "Double-clicking on the desktop",
+  desktop_right_click: () => "Right-clicking on the desktop",
+  desktop_drag: () => "Dragging",
+  desktop_scroll: () => "Scrolling",
+  desktop_type: () => "Typing on the desktop",
+  desktop_key: (args) => {
+    const key = Array.isArray(args?.key) ? args.key.join("+") : args?.key;
+    return `Pressing ${presenceShort(key, 16)}`;
+  },
+  desktop_launch: (args) => `Opening ${presenceShort(args?.app, 28)}`,
+  desktop_focus: () => "Focusing a window",
+  desktop_close_window: () => "Closing a window",
+  desktop_actions: (args) => `Running ${Array.isArray(args?.actions) ? args.actions.length : 0} desktop actions`,
+});
+
 export const DESKTOP_TOOLS = [
   {
     name: "desktop_capabilities",
@@ -617,6 +645,7 @@ export function createDesktopToolHandler({
   onTutoringChange,
   onStop,
   onReadSteering,
+  sessionLabel,
   sessionId: defaultSessionId,
 } = {}) {
   if (!driver || (
@@ -641,6 +670,68 @@ export function createDesktopToolHandler({
   const callDriverMethod = (clientMethod, rpcMethod, params, options) => {
     if (typeof driver[clientMethod] === "function") return driver[clientMethod](params, options);
     return callDriver(rpcMethod, params, options);
+  };
+
+  const presenceAgent = () => {
+    try {
+      if (typeof sessionLabel === "function") return String(sessionLabel() || "Agent").slice(0, 32);
+      if (typeof sessionLabel === "string" && sessionLabel.trim()) return sessionLabel.trim().slice(0, 32);
+    } catch { /* fall back to the generic agent name */ }
+    return "Agent";
+  };
+
+  // Fire-and-forget, best-effort presence update. Failures never affect the tool.
+  const sendPresence = (sessionId, action, { point } = {}) => {
+    if (typeof action !== "string" || !action.trim()) return;
+    try {
+      const params = {
+        ...(sessionId ? { sessionId } : {}),
+        agent: presenceAgent(),
+        action: action.trim().slice(0, 64),
+      };
+      if (point && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y))) {
+        params.x = Math.round(Number(point.x));
+        params.y = Math.round(Number(point.y));
+        params.ripple = true;
+      }
+      const pending = typeof driver.overlayPresence === "function"
+        ? driver.overlayPresence(params)
+        : callDriver("overlay_presence", params);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch { /* presence never fails an action */ }
+  };
+
+  const presencePoint = (params, result, { end = false } = {}) => {
+    const pick = (object, xKey, yKey) => {
+      if (!object || typeof object !== "object") return null;
+      const x = Number(object[xKey]);
+      const y = Number(object[yKey]);
+      return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+    };
+    if (result && typeof result === "object") {
+      const fromResult = end
+        ? pick(result, "toX", "toY")
+        : pick(result, "x", "y");
+      if (fromResult) return fromResult;
+    }
+    if (end) return pick(params, "toX", "toY");
+    if (Object.prototype.hasOwnProperty.call(params || {}, "x")) return pick(params, "x", "y");
+    return null;
+  };
+
+  const presencePointForActions = (actions) => {
+    for (let index = actions.length - 1; index >= 0; index -= 1) {
+      const action = actions[index];
+      if (action?.type === "click") {
+        const point = presencePoint(action, null);
+        if (point) return point;
+      }
+      if (action?.type === "drag") {
+        const point = presencePoint(action, null, { end: true });
+        if (point) return point;
+      }
+    }
+    return null;
   };
 
   const localTutoring = new Set();
@@ -1001,7 +1092,11 @@ export function createDesktopToolHandler({
       const params = await withLease({ sessionId, ...parsePointOrRef(args) });
       if (params.button === undefined) params.button = "left";
       if (params.clickCount === undefined) params.clickCount = 1;
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_double_click(args) {
@@ -1013,7 +1108,11 @@ export function createDesktopToolHandler({
         button: parsed.button || "left",
         clickCount: 2,
       });
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_double_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_right_click(args) {
@@ -1025,7 +1124,11 @@ export function createDesktopToolHandler({
         button: "right",
         clickCount: 1,
       });
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_right_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_move(args) {
@@ -1071,7 +1174,11 @@ export function createDesktopToolHandler({
         }
         params.durationMs = Math.round(durationMs);
       }
-      return jsonContent(await callDriver("drag", params));
+      const result = await callDriver("drag", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_drag(args), {
+        point: presencePoint(params, result, { end: true }),
+      });
+      return jsonContent(result);
     },
 
     async desktop_scroll(args) {
@@ -1090,7 +1197,9 @@ export function createDesktopToolHandler({
       params.deltaX = Math.round(nx);
       params.deltaY = Math.round(ny);
       await withLease(params);
-      return jsonContent(await callDriver("scroll", params));
+      const result = await callDriver("scroll", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_scroll(args));
+      return jsonContent(result);
     },
 
     async desktop_type(args) {
@@ -1117,6 +1226,7 @@ export function createDesktopToolHandler({
         const written = resultClipboard?.writtenText ?? result.writtenText ?? text;
         recordClipboard(sessionId, prev, written);
       }
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_type(args));
       return jsonContent(result);
     },
 
@@ -1131,7 +1241,9 @@ export function createDesktopToolHandler({
         }
         params.durationMs = Math.round(durationMs);
       }
-      return jsonContent(await callDriver("key", params));
+      const result = await callDriver("key", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_key(args));
+      return jsonContent(result);
     },
 
     async desktop_windows(args) {
@@ -1166,7 +1278,9 @@ export function createDesktopToolHandler({
         sessionId,
         windowId,
       });
-      return jsonContent(await callDriver("focus_window", params));
+      const result = await callDriver("focus_window", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_focus(args));
+      return jsonContent(result);
     },
 
     async desktop_close_window(args) {
@@ -1177,7 +1291,9 @@ export function createDesktopToolHandler({
         sessionId,
         windowId,
       });
-      return jsonContent(await callDriver("close_window", params));
+      const result = await callDriver("close_window", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_close_window(args));
+      return jsonContent(result);
     },
 
     async desktop_launch(args) {
@@ -1197,6 +1313,7 @@ export function createDesktopToolHandler({
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.env !== undefined ? { env: args.env } : {}),
       });
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_launch(args));
       return jsonContent(launched);
     },
 
@@ -1243,7 +1360,11 @@ export function createDesktopToolHandler({
       const params = await withLease({ sessionId, actions });
       const waitMs = actions.reduce((sum, action) => sum + (action.type === "wait" ? action.ms : 0), 0);
       const timeoutMs = Math.min(360000, 30000 + waitMs * 2 + actions.length * 500);
-      return jsonContent(await callDriverMethod("actionsBatch", "actions_batch", params, { timeoutMs }));
+      const result = await callDriverMethod("actionsBatch", "actions_batch", params, { timeoutMs });
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_actions(args), {
+        point: presencePointForActions(actions),
+      });
+      return jsonContent(result);
     },
 
     async desktop_wait_for_change(args) {

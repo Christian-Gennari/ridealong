@@ -160,6 +160,8 @@ const createDefaultHandler = () => {
         return { ok: true, cleared: true };
       case "overlay_status":
         return { ok: true, tutoring: params.tutoring, text: params.text };
+      case "overlay_presence":
+        return { ok: true, presence: "full", active: true };
       case "session_cleanup":
         return { ok: true, closedWindows: params.windowIds || [] };
       case "lease_set":
@@ -1545,6 +1547,97 @@ test("desktop_wait_for_change validates timing options and calls wait_for_change
     );
   }
   assert.equal(fake.calls.length, beforeInvalid, "invalid wait options fail before calling the driver");
+});
+
+test("mutating desktop tools send fire-and-forget presence without typed text or clipboard", async (t) => {
+  const { handler } = createDefaultHandler();
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  let agentName = "Claude";
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter: { launchApp: async () => ({ pid: 1234, pgid: 1234 }) },
+    getLeaseToken: () => "lease-presence",
+    sessionLabel: () => agentName,
+  });
+  const presenceCalls = () => fake.findCalls("overlay_presence").map((call) => call.params);
+
+  await handle("desktop_click", { sessionId: "sess-1", x: 12, y: 34 });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Clicking on the desktop"));
+  let last = presenceCalls().at(-1);
+  assert.equal(last.agent, "Claude");
+  assert.equal(last.action, "Clicking on the desktop");
+  assert.equal(last.x, 12);
+  assert.equal(last.y, 34);
+  assert.equal(last.ripple, true);
+
+  await handle("desktop_double_click", { sessionId: "sess-1", x: 5, y: 6 });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Double-clicking on the desktop"));
+  await handle("desktop_right_click", { sessionId: "sess-1", x: 5, y: 6 });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Right-clicking on the desktop"));
+
+  await handle("desktop_drag", { sessionId: "sess-1", from: { x: 1, y: 2 }, to: { x: 30, y: 40 } });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Dragging"));
+  last = presenceCalls().find((params) => params.action === "Dragging");
+  assert.equal(last.x, 30);
+  assert.equal(last.y, 40);
+  assert.equal(last.ripple, true);
+
+  await handle("desktop_scroll", { sessionId: "sess-1", x: 5, y: 5, deltaY: 10 });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Scrolling"));
+
+  const secret = "correct-horse-battery-staple";
+  await handle("desktop_type", { sessionId: "sess-1", text: secret });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Typing on the desktop"));
+  const typingPresence = presenceCalls().find((params) => params.action === "Typing on the desktop");
+  assert.equal(typingPresence.action, "Typing on the desktop");
+  assert.ok(!JSON.stringify(typingPresence).includes(secret), "typed text never reaches presence");
+  assert.equal(typingPresence.text, undefined);
+  assert.equal(typingPresence.x, undefined);
+
+  await handle("desktop_key", { sessionId: "sess-1", key: "Ctrl+Shift+T" });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Pressing Ctrl+Shift+T"));
+  await handle("desktop_focus", { sessionId: "sess-1", windowId: "0x2" });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Focusing a window"));
+  await handle("desktop_close_window", { sessionId: "sess-1", windowId: 42 });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Closing a window"));
+  await handle("desktop_launch", { sessionId: "sess-1", app: process.execPath });
+  await waitFor(() => presenceCalls().some((params) => String(params.action).startsWith("Opening ")));
+
+  agentName = "Claude 2";
+  await handle("desktop_actions", {
+    sessionId: "sess-1",
+    actions: [
+      { type: "click", x: 7, y: 8 },
+      { type: "type", text: secret },
+      { type: "wait", ms: 0 },
+    ],
+  });
+  await waitFor(() => presenceCalls().some((params) => params.action === "Running 3 desktop actions"));
+  last = presenceCalls().find((params) => params.action === "Running 3 desktop actions");
+  assert.equal(last.agent, "Claude 2");
+  assert.equal(last.x, 7);
+  assert.equal(last.y, 8);
+  assert.ok(!JSON.stringify(last).includes(secret), "batch typed text never reaches presence");
+
+  // Presence failures are ignored and never fail the desktop action.
+  const failing = await startFakeDriver(t, async (req, sock) => (
+    req.method === "overlay_presence"
+      ? { __rpcError: { code: -32601, message: "unknown method" } }
+      : handler(req, sock)
+  ));
+  const failingClient = createDesktopClient({ socketPath: failing.socketPath });
+  t.after(() => failingClient.close());
+  const failingHandle = createDesktopToolHandler({
+    driver: failingClient,
+    adapter: {},
+    getLeaseToken: () => "lease",
+    sessionLabel: () => "Claude",
+  });
+  const click = parseToolJson(await failingHandle("desktop_click", { sessionId: "sess-1", x: 1, y: 2 }));
+  assert.equal(click.ok, true);
+  await sleep(50);
 });
 
 test("ridealong_steer reads and drains queued human steering messages", async (t) => {

@@ -284,6 +284,7 @@ test("config: defaults, atomic save with 0600/0700 permissions, reload and token
   assert.equal(defaults.unsafeNoSystemd, false);
   assert.equal(defaults.uinputEnabled, false);
   assert.equal(defaults.backend, "auto");
+  assert.equal(defaults.presence, "minimal");
   assert.equal(defaults.token, undefined);
 
   const saved = saveHostConfig({
@@ -296,6 +297,7 @@ test("config: defaults, atomic save with 0600/0700 permissions, reload and token
     unsafeNoSystemd: true,
     uinputEnabled: true,
     backend: "wayland",
+    presence: "full",
   }, { env });
 
   assert.equal(saved.port, 6090);
@@ -313,6 +315,7 @@ test("config: defaults, atomic save with 0600/0700 permissions, reload and token
   assert.equal(reloaded.unsafeNoSystemd, true);
   assert.equal(reloaded.uinputEnabled, true);
   assert.equal(reloaded.backend, "wayland");
+  assert.equal(reloaded.presence, "full");
 
   const token = ensureHostToken(reloaded, { env });
   assert.match(token, /^[0-9a-f]{64}$/);

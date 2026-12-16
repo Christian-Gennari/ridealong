@@ -21,15 +21,16 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 #[path = "../src/overlay/mask.rs"]
-#[allow(dead_code)]
 mod mask;
 #[path = "../src/overlay/wayland.rs"]
-#[allow(dead_code)]
 mod overlay_wayland;
 
 use mask::{
-    dirty_regions, render_overlay_rgba, Annotation, AnnotationKind, ControlBarState, OverlayCursor,
-    OverlayState, OverlayStatus,
+    dirty_regions, render_overlay_rgba, render_presence_rgba, render_scene_rgba_with_options,
+    Annotation, AnnotationKind, ControlBarState, OverlayCursor, OverlayState, OverlayStatus,
+    PresenceAction, PresenceMode, PresenceRippleFrame, PresenceScene, PresenceState,
+    SceneRenderOptions, MAX_PRESENCE_AGENT_CHARS, MAX_PRESENCE_LABEL_CHARS, PRESENCE_IDLE_MS,
+    PRESENCE_PILL_HEIGHT, PRESENCE_RIPPLE_MS, PRESENCE_STATUS_MS,
 };
 use overlay_wayland::{
     wayland_layer_shell_supported, wayland_layer_shell_supported_with_extension,
@@ -224,7 +225,7 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
         radius: Some(30),
         ..Default::default()
     };
-    let rgba = render_overlay_rgba(width, height, &[circle.clone()], None, None);
+    let rgba = render_overlay_rgba(width, height, std::slice::from_ref(&circle), None, None);
     assert_eq!(rgba.len(), (width * height * 4) as usize);
     assert_eq!(pixel_at(&rgba, width, 0, 0), [0, 0, 0, 0]);
     let ring = pixel_at(&rgba, width, 130, 80);
@@ -237,7 +238,7 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
 
     // Box stroke: edge painted, interior transparent.
     let boxed = box_annotation("box", 20, 30, 100, 70, 10_000);
-    let rgba = render_overlay_rgba(width, height, &[boxed.clone()], None, None);
+    let rgba = render_overlay_rgba(width, height, std::slice::from_ref(&boxed), None, None);
     let edge = pixel_at(&rgba, width, 60, 31);
     assert!(edge[0] > 200 && edge[1] < 80 && edge[3] > 0, "box edge: {edge:?}");
     assert_eq!(pixel_at(&rgba, width, 70, 65), [0, 0, 0, 0]);
@@ -255,7 +256,7 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
         to_y: Some(120),
         ..Default::default()
     };
-    let rgba = render_overlay_rgba(width, height, &[arrow.clone()], None, None);
+    let rgba = render_overlay_rgba(width, height, std::slice::from_ref(&arrow), None, None);
     assert_eq!(pixel_at(&rgba, width, 2, 2), [0, 0, 0, 0]);
     assert!(
         count_nontransparent_in_rect(&rgba, width, 195, 115, 90, 90) > 50,
@@ -293,7 +294,7 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
         label: Some("HELLO".to_string()),
         ..Default::default()
     };
-    let rgba = render_overlay_rgba(width, height, &[label.clone()], None, None);
+    let rgba = render_overlay_rgba(width, height, std::slice::from_ref(&label), None, None);
     let regions = dirty_regions(width, height, &[label], None, None, None);
     assert_eq!(regions.len(), 1);
     let region = regions[0];
@@ -319,7 +320,7 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
         steps: Some(vec!["Open menu".to_string(), "Choose Save".to_string()]),
         ..Default::default()
     };
-    let rgba = render_overlay_rgba(width, height, &[steps.clone()], None, None);
+    let rgba = render_overlay_rgba(width, height, std::slice::from_ref(&steps), None, None);
     let regions = dirty_regions(width, height, &[steps], None, None, None);
     assert_eq!(regions.len(), 1);
     let region = regions[0];
@@ -376,6 +377,152 @@ fn render_overlay_rgba_draws_primitives_inside_bounds() {
     let regions = dirty_regions(width, height, &[], None, None, Some(&bar));
     assert_eq!(regions.len(), 1);
     assert!(regions[0].x + regions[0].width as i32 <= width as i32);
+}
+
+#[test]
+fn presence_mode_parses_and_defaults_by_host_mode() {
+    assert_eq!(PresenceMode::parse("minimal"), Some(PresenceMode::Minimal));
+    assert_eq!(PresenceMode::parse(" FULL "), Some(PresenceMode::Full));
+    assert_eq!(PresenceMode::parse("off"), Some(PresenceMode::Off));
+    assert_eq!(PresenceMode::parse("bogus"), None);
+    assert_eq!(PresenceMode::from_value(None, true), PresenceMode::Minimal);
+    assert_eq!(PresenceMode::from_value(None, false), PresenceMode::Full);
+    assert_eq!(
+        PresenceMode::from_value(Some("full"), true),
+        PresenceMode::Full
+    );
+    assert_eq!(
+        PresenceMode::from_value(Some("off"), false),
+        PresenceMode::Off
+    );
+    assert_eq!(
+        PresenceMode::from_value(Some("nope"), true),
+        PresenceMode::Minimal
+    );
+}
+
+#[test]
+fn presence_state_fades_hides_at_idle_and_expires_ripple() {
+    let start = Instant::now();
+    let mut state = PresenceState::new();
+    let action = PresenceAction::new("Claude", "Typing in Mousepad", Some((420, 300)), true);
+    state.trigger(action, start);
+    let scene = state.scene(start);
+    assert!(scene.visible);
+    assert_eq!(scene.agent, "Claude");
+    assert_eq!(scene.label, "Typing in Mousepad");
+    assert!((scene.opacity - 1.0).abs() < 0.001);
+    let ripple = scene.ripple.expect("click ripple");
+    assert_eq!((ripple.x, ripple.y), (420, 300));
+    assert!(ripple.progress < 0.01);
+
+    // Ripple animates and expires after ~250 ms.
+    let mid = state.scene(start + Duration::from_millis(PRESENCE_RIPPLE_MS / 2));
+    let mid_ripple = mid.ripple.expect("mid ripple");
+    assert!(mid_ripple.progress > 0.4 && mid_ripple.progress < 0.6);
+    state.tick(start + Duration::from_millis(PRESENCE_RIPPLE_MS));
+    assert!(state.scene(start + Duration::from_millis(PRESENCE_RIPPLE_MS)).ripple.is_none());
+    assert!(state.active_point().is_none());
+
+    // Still visible before the status timeout, then faded out at ~1.5 s.
+    let before = state.scene(start + Duration::from_millis(PRESENCE_STATUS_MS - 150));
+    assert!(before.visible);
+    assert!(before.opacity > 0.3 && before.opacity < 0.7);
+    let hidden = state.scene(start + Duration::from_millis(PRESENCE_STATUS_MS));
+    assert!(!hidden.visible);
+    assert!(hidden.is_empty());
+
+    // Idle clears the state at ~2 s.
+    state.tick(start + Duration::from_millis(PRESENCE_IDLE_MS - 1));
+    assert!(state.is_active());
+    state.tick(start + Duration::from_millis(PRESENCE_IDLE_MS));
+    assert!(!state.is_active());
+    assert!(state.scene(start + Duration::from_millis(PRESENCE_IDLE_MS)).is_empty());
+    assert!(state.next_deadline(start + Duration::from_millis(PRESENCE_IDLE_MS)).is_none());
+}
+
+#[test]
+fn presence_action_truncates_and_sanitizes_labels_but_keeps_them_bounded() {
+    let long_label = format!("  Typing\n\t{}  ", "x".repeat(200));
+    let long_agent = "a".repeat(100);
+    let action = PresenceAction::new(&long_agent, &long_label, None, true);
+    assert_eq!(action.agent.chars().count(), MAX_PRESENCE_AGENT_CHARS);
+    assert!(action.agent.ends_with('…'));
+    assert_eq!(action.label.chars().count(), MAX_PRESENCE_LABEL_CHARS);
+    assert!(action.label.ends_with('…'));
+    assert!(!action.label.contains('\n'));
+    assert!(!action.label.contains('\t'));
+    assert!(!action.ripple, "ripple needs a point");
+
+    let empty = PresenceAction::new("", "", Some((1, 2)), true);
+    assert_eq!(empty.agent, "Agent");
+    assert_eq!(empty.label, "Working");
+    assert!(empty.ripple);
+
+    // Multi-byte labels truncate on character boundaries.
+    let unicode = PresenceAction::new("Hermes", &"é".repeat(100), None, false);
+    assert_eq!(unicode.label.chars().count(), MAX_PRESENCE_LABEL_CHARS);
+    assert!(unicode.label.ends_with('…'));
+}
+
+#[test]
+fn render_presence_smoke_glow_pill_ripple_and_fallback_border() {
+    let width = 640u32;
+    let height = 360u32;
+    let width_i = width as i32;
+    let scene = PresenceScene {
+        visible: true,
+        agent: "Claude".to_string(),
+        label: "Typing in Mousepad".to_string(),
+        opacity: 1.0,
+        ripple: Some(PresenceRippleFrame {
+            x: 320,
+            y: 220,
+            progress: 0.4,
+        }),
+    };
+    let rgba = render_presence_rgba(width, height, &scene, true, 12);
+    assert_eq!(rgba.len(), (width * height * 4) as usize);
+    let edge = pixel_at(&rgba, width, 0, height / 2);
+    let inner = pixel_at(&rgba, width, 1, height / 2);
+    let deep = pixel_at(&rgba, width, 2, height / 2);
+    assert!(edge[2] > 180 && edge[3] > inner[3] && inner[3] > deep[3], "edge glow gradient: {edge:?} {inner:?} {deep:?}");
+    assert_eq!(pixel_at(&rgba, width, 100, 100), [0, 0, 0, 0]);
+    // Pill sits near the top center, 28 px tall.
+    let pill_x = width / 2;
+    assert!(count_nontransparent_in_rect(&rgba, width, width_i / 2 - 40, 12, 80, PRESENCE_PILL_HEIGHT) > 200);
+    assert_eq!(pixel_at(&rgba, width, pill_x, 10), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&rgba, width, pill_x, 12 + PRESENCE_PILL_HEIGHT + 1), [0, 0, 0, 0]);
+    // Ripple ring is drawn around the click point.
+    assert!(
+        count_nontransparent_in_rect(&rgba, width, 280, 180, 80, 80) > 30,
+        "ripple ring should draw pixels near click point"
+    );
+
+    // Non-composited fallback: solid border via shape rects, no full-screen fill.
+    let fallback = render_presence_rgba(width, height, &scene, false, 12);
+    let fallback_edge = pixel_at(&fallback, width, 0, height / 2);
+    assert_eq!(fallback_edge[3], 255);
+    assert_eq!(pixel_at(&fallback, width, 200, 200), [0, 0, 0, 0]);
+    assert!(!fallback.as_chunks::<4>().0.iter().all(|pixel| pixel[3] != 0));
+
+    // Full mode combines annotations with the presence layer.
+    let annotation = box_annotation("box", 40, 50, 100, 70, 5000);
+    let combined = render_scene_rgba_with_options(
+        width,
+        height,
+        &[annotation],
+        None,
+        None,
+        None,
+        &SceneRenderOptions {
+            presence: Some(&scene),
+            composited: true,
+            pill_top: 12,
+        },
+    );
+    assert!(pixel_at(&combined, width, 42, 52)[3] > 0);
+    assert!(pixel_at(&combined, width, 0, height / 2)[3] > 0);
 }
 
 #[test]
@@ -815,7 +962,9 @@ fn count_color_pixels<F>(rgba: &[u8], mut predicate: F) -> usize
 where
     F: FnMut(u8, u8, u8, u8) -> bool,
 {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .filter(|pixel| predicate(pixel[0], pixel[1], pixel[2], pixel[3]))
         .count()
 }
@@ -875,6 +1024,7 @@ fn x11_overlay_clickthrough_capture_sync_and_cleanup() {
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/tmp/ridealong-test-no-session-bus",
         )
+        .env_remove("RIDEALONG_PRESENCE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -886,6 +1036,7 @@ fn x11_overlay_clickthrough_capture_sync_and_cleanup() {
     let capabilities = client.result("capabilities", None);
     assert_eq!(capabilities["backend"], "x11");
     assert_eq!(capabilities["overlay"], true);
+    assert_eq!(capabilities["presence"], "full");
     assert_eq!(capabilities["width"], 1024);
     assert_eq!(capabilities["height"], 768);
 
@@ -1179,4 +1330,107 @@ fn x11_overlay_clickthrough_capture_sync_and_cleanup() {
 
     // Unused error helper check: invalid annotation kind must return invalid_args.
     let _ = window.root;
+}
+
+#[test]
+fn x11_presence_rpc_renders_hides_for_capture_and_idles() {
+    let Some(xvfb) = start_xvfb() else {
+        eprintln!("skipping Xvfb presence integration test: Xvfb is not available in PATH");
+        return;
+    };
+    let dir = TestDir::new("presence");
+    let socket_path = dir.join("desktop.sock");
+    let child = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--display")
+        .arg(&xvfb.display)
+        .arg("--backend")
+        .arg("auto")
+        .env("RIDEALONG_PRESENCE", "minimal")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/tmp/ridealong-test-no-session-bus",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ridealong-desktop serve");
+    let mut _server = ChildGuard::new(child);
+    let mut client = RpcClient::connect(&socket_path);
+
+    let capabilities = client.result("capabilities", None);
+    assert_eq!(capabilities["presence"], "minimal");
+
+    let presence = client.result(
+        "overlay_presence",
+        Some(json!({
+            "sessionId": "s1",
+            "agent": "Claude",
+            "action": "Clicking on the desktop",
+            "x": 500,
+            "y": 300,
+            "ripple": true
+        })),
+    );
+    assert_eq!(presence["ok"], true);
+    assert_eq!(presence["presence"], "minimal");
+    assert_eq!(presence["active"], true);
+
+    let accent = |r: u8, g: u8, b: u8, a: u8| a > 0 && r < 80 && (80..190).contains(&g) && b > 180;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let window_id = loop {
+        let with_overlay = client.result(
+            "screenshot",
+            Some(json!({"sessionId": "s1", "includeOverlay": true})),
+        );
+        let (width, height, rgba_with) =
+            decode_png_rgba(with_overlay["dataBase64"].as_str().expect("base64"));
+        let accent_pixels = count_color_pixels(&rgba_with, accent);
+        if accent_pixels > 500 {
+            assert!(pixel_at(&rgba_with, width, 0, height / 2)[2] > 200);
+            let status = client.result("overlay_status", None);
+            break status["windowId"]
+                .as_u64()
+                .map(|id| id as u32)
+                .expect("presence overlay window id");
+        }
+        if Instant::now() >= deadline {
+            panic!("presence overlay never rendered (accent pixels: {accent_pixels})");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(x11_overlay_window_exists(&xvfb.display, window_id));
+    assert!(x11_overlay_window_viewable(&xvfb.display, window_id));
+
+    // Agent captures hide the presence overlay (capture barrier invariant).
+    let clean = client.result("screenshot", Some(json!({"sessionId": "s1"})));
+    let (_, _, rgba_clean) =
+        decode_png_rgba(clean["dataBase64"].as_str().expect("base64"));
+    assert_eq!(
+        count_color_pixels(&rgba_clean, accent),
+        0,
+        "presence overlay leaked into agent capture"
+    );
+
+    // After the last action the overlay disappears (~1.5 s) and stays idle.
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        if !x11_overlay_window_exists(&xvfb.display, window_id) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("presence overlay did not disappear after idle timeout");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let idle_shot = client.result(
+        "screenshot",
+        Some(json!({"sessionId": "s1", "includeOverlay": true})),
+    );
+    let (_, _, rgba_idle) =
+        decode_png_rgba(idle_shot["dataBase64"].as_str().expect("base64"));
+    assert_eq!(count_color_pixels(&rgba_idle, accent), 0);
 }

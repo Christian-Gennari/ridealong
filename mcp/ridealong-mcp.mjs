@@ -1207,6 +1207,7 @@ const ensureDesktop = () => {
   desktopHandler = createDesktopToolHandler({
     driver: desktopClient,
     adapter: desktopAdapter,
+    sessionLabel: () => label,
     getLeaseToken: () => desktopLeaseToken,
     isTutoring: (sessionId) => isTutoringSession(sessionId),
     onTutoringChange: async ({ sessionId, tutoring, caption }) => {
