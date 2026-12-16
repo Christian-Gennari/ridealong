@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { die, run } from "./lib.mjs";
 import { HOST_DEFAULTS, RECLAIM_MODE, STRICTNESS, hostPaths } from "../shared/host-protocol.mjs";
+import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const UNIT_NAME = "ridealong-host.service";
@@ -19,7 +20,7 @@ export const defaultDaemonPath = (repoRoot = ROOT) => path.join(repoRoot, "host"
 
 export const HOST_USAGE = `Usage: ridealong host <command>
 
-  install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput]
+  install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput] [--presence minimal|full|off]
           Write ~/.config/ridealong/host.json and install the systemd user unit
   start [--foreground] [--port N] [--unsafe-no-systemd]
           Start the host daemon (systemd user service or foreground)
@@ -284,7 +285,11 @@ export const hostInstall = ({
 } = {}) => {
   const opts = parseHostArgs(args, {
     flags: { "--unsafe-no-systemd": "unsafeNoSystemd", "--uinput": "uinput" },
-    values: { "--port": { name: "port" }, "--allow-host": { name: "allowedHosts", repeat: true } },
+    values: {
+      "--port": { name: "port" },
+      "--allow-host": { name: "allowedHosts", repeat: true },
+      "--presence": { name: "presence" },
+    },
   });
   if (opts.help) {
     out(HOST_USAGE);
@@ -313,6 +318,10 @@ export const hostInstall = ({
     },
     unsafeNoSystemd,
     uinputEnabled: uinput,
+    presence: normalizePresenceMode(
+      opts.presence ?? existing.presence ?? env.RIDEALONG_PRESENCE ?? "minimal",
+      { hostMode: true },
+    ),
     token,
     systemd: { unit: UNIT_NAME, installed: !unsafeNoSystemd },
     installedAt: existing.installedAt || new Date().toISOString(),
@@ -403,6 +412,7 @@ export const hostStart = async ({
       VIEWER_TOKEN: config.token || "",
       RIDEALONG_HOST_TOKEN: config.token || "",
       ALLOWED_HOSTS: (config.allowHosts || config.allowedHosts || []).join(","),
+      RIDEALONG_PRESENCE: normalizePresenceMode(env.RIDEALONG_PRESENCE ?? config.presence, { hostMode: true }),
     };
     const code = await new Promise((resolve) => {
       let child;

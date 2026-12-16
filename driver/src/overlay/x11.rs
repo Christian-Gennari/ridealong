@@ -13,22 +13,22 @@
 //! drawn pixels, so underlying windows stay unobstructed while annotations
 //! render on screen.
 
-use std::collections::HashMap;
-
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{ConnectionExt as _, SO, SK};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, PropMode, Rectangle, StackMode, VisualClass,
-    Window, WindowClass,
+    Atom, AtomEnum, BackingStore, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+    ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, PropMode, Rectangle,
+    StackMode, VisualClass, Window, WindowClass,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::session::DriverError;
 
 use super::mask::{
-    render_scene_rgba, Annotation, ControlBarState, OverlayCursor, OverlayStatus,
+    opaque_bounding_rects, render_scene_rgba_with_options, Annotation, ControlBarState,
+    OverlayCursor, OverlayStatus, PresenceScene, SceneRenderOptions, PRESENCE_PILL_TOP,
 };
 
 fn overlay_error(context: &str, error: impl std::fmt::Display) -> DriverError {
@@ -56,6 +56,7 @@ pub struct X11Overlay {
     destroyed: bool,
     last_data: Option<Vec<u8>>,
     last_rects: Vec<Rectangle>,
+    pill_top: i32,
 }
 
 impl X11Overlay {
@@ -138,8 +139,9 @@ impl X11Overlay {
                 let aux = CreateWindowAux::new()
                     .background_pixel(0)
                     .border_pixel(0)
+                    .backing_store(BackingStore::ALWAYS)
                     .override_redirect(1)
-                    .event_mask(EventMask::NO_EVENT);
+                    .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY);
                 conn.create_window(
                     root_depth,
                     window,
@@ -169,6 +171,7 @@ impl X11Overlay {
             .map_err(|error| overlay_error("create gc", error))?;
 
         configure_window_properties(&conn, window, root, root_depth, width, height)?;
+        let pill_top = detect_pill_top(&conn, root);
 
         // Critical click-through invariant: EMPTY XShape input region.
         conn.shape_rectangles(
@@ -180,8 +183,6 @@ impl X11Overlay {
             0,
             &[],
         )
-        .map_err(|error| overlay_error("shape input", error))?
-        .check()
         .map_err(|error| overlay_error("shape input", error))?;
         conn.shape_rectangles(
             SO::SET,
@@ -192,8 +193,6 @@ impl X11Overlay {
             0,
             &[],
         )
-        .map_err(|error| overlay_error("shape bounding", error))?
-        .check()
         .map_err(|error| overlay_error("shape bounding", error))?;
 
         conn.sync()
@@ -216,6 +215,7 @@ impl X11Overlay {
             destroyed: false,
             last_data: None,
             last_rects: Vec::new(),
+            pill_top,
         })
     }
 
@@ -266,46 +266,41 @@ impl X11Overlay {
         cursor: Option<&OverlayCursor>,
         status: Option<&OverlayStatus>,
         bar: Option<&ControlBarState>,
+        presence: Option<&PresenceScene>,
     ) -> Result<(), DriverError> {
         if self.destroyed {
             return Err(overlay_error("show", "overlay window was destroyed"));
         }
-        let rgba = render_scene_rgba(
+        let rgba = render_scene_rgba_with_options(
             self.width,
             self.height,
             annotations,
             cursor,
             status,
             bar,
+            &SceneRenderOptions {
+                presence,
+                composited: self.argb,
+                pill_top: self.pill_top,
+            },
         );
         let rects = bounding_rects_from_rgba(self.width, self.height, &rgba);
-        let data = self.encode_rgba_for_server(&rgba)?;
+        let data = self.encode_rgba_for_server(&rgba, &rects)?;
         let has_content = !annotations.is_empty()
             || cursor.map(|cursor| cursor.visible).unwrap_or(false)
             || status.map(|status| status.visible).unwrap_or(false)
-            || bar.map(|bar| bar.visible).unwrap_or(false);
+            || bar.map(|bar| bar.visible).unwrap_or(false)
+            || presence.map(|presence| !presence.is_empty()).unwrap_or(false);
         self.has_content = has_content;
 
         self.apply_shape_rects(SK::BOUNDING, &rects)?;
 
         if self.has_content && !self.capture_hidden {
             if !self.mapped {
-                self.conn
-                    .map_window(self.window)
-                    .map_err(|error| overlay_error("map window", error))?
-                    .check()
-                    .map_err(|error| overlay_error("map window", error))?;
-                self.mapped = true;
+                self.map_and_wait()?;
             }
-            self.conn
-                .configure_window(
-                    self.window,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )
-                .map_err(|error| overlay_error("raise window", error))?
-                .check()
-                .map_err(|error| overlay_error("raise window", error))?;
-            self.upload_image(&data)?;
+            self.raise_window()?;
+            self.upload_image(&data, &rects)?;
         } else if self.mapped {
             self.unmap_internal()?;
         }
@@ -313,6 +308,78 @@ impl X11Overlay {
         self.last_data = Some(data);
         self.last_rects = rects;
         self.sync()?;
+        self.service_expose()?;
+        Ok(())
+    }
+
+    /// Drain pending X events on the overlay connection. If an Expose event
+    /// arrived for our window (no compositor/backing store, or another window
+    /// briefly covered it), redraw and re-upload the cached frame. Returns
+    /// true when an Expose was handled.
+    pub fn service_expose(&mut self) -> Result<bool, DriverError> {
+        if self.destroyed {
+            return Ok(false);
+        }
+        let mut exposed = false;
+        loop {
+            let event = self
+                .conn
+                .poll_for_event()
+                .map_err(|error| overlay_error("poll event", error))?;
+            match event {
+                Some(Event::Expose(event)) if event.window == self.window => exposed = true,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        if !exposed {
+            return Ok(false);
+        }
+        if self.has_content && !self.capture_hidden && self.mapped {
+            self.redraw_cached()?;
+            self.sync()?;
+        }
+        Ok(true)
+    }
+
+    fn redraw_cached(&self) -> Result<(), DriverError> {
+        if let Some(data) = self.last_data.as_deref() {
+            self.upload_image(data, &self.last_rects)?;
+        }
+        Ok(())
+    }
+
+    fn map_and_wait(&mut self) -> Result<(), DriverError> {
+        self.conn
+            .map_window(self.window)
+            .map_err(|error| overlay_error("map window", error))?
+            .check()
+            .map_err(|error| overlay_error("map window", error))?;
+        self.mapped = true;
+        // The round-trip above confirms MapNotify was generated. Drain any
+        // pending Expose/MapNotify events from the map clear now, since the
+        // caller uploads the full frame immediately after this returns.
+        loop {
+            let event = self
+                .conn
+                .poll_for_event()
+                .map_err(|error| overlay_error("map notify", error))?;
+            if event.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn raise_window(&mut self) -> Result<(), DriverError> {
+        self.conn
+            .configure_window(
+                self.window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .map_err(|error| overlay_error("raise window", error))?
+            .check()
+            .map_err(|error| overlay_error("raise window", error))?;
         Ok(())
     }
 
@@ -361,31 +428,15 @@ impl X11Overlay {
                 result?;
             }
             if !self.mapped {
-                self.conn
-                    .map_window(self.window)
-                    .map_err(|error| overlay_error("restore map", error))?
-                    .check()
-                    .map_err(|error| overlay_error("restore map", error))?;
-                self.mapped = true;
+                self.map_and_wait()?;
             }
-            self.conn
-                .configure_window(
-                    self.window,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                )
-                .map_err(|error| overlay_error("restore raise", error))?
-                .check()
-                .map_err(|error| overlay_error("restore raise", error))?;
-            let data = self.last_data.take();
-            if let Some(data) = data {
-                let result = self.upload_image(&data);
-                self.last_data = Some(data);
-                result?;
-            }
+            self.raise_window()?;
+            self.redraw_cached()?;
         } else if self.mapped {
             self.unmap_internal()?;
         }
         self.sync()?;
+        self.service_expose()?;
         Ok(())
     }
 
@@ -436,74 +487,126 @@ impl X11Overlay {
         Ok(())
     }
 
-    fn encode_rgba_for_server(&self, rgba: &[u8]) -> Result<Vec<u8>, DriverError> {
-        let pixel_count = self.width as usize * self.height as usize;
+    fn encode_rgba_for_server(
+        &self,
+        rgba: &[u8],
+        rects: &[Rectangle],
+    ) -> Result<Vec<u8>, DriverError> {
+        let width = self.width as usize;
+        let pixel_count = width * self.height as usize;
         if rgba.len() < pixel_count * 4 {
             return Err(overlay_error("encode", "RGBA buffer is too small"));
         }
-        let mut output = Vec::with_capacity(pixel_count * 4);
-        if self.argb {
-            // 32-bit ARGB visual expects premultiplied BGRA in LSB-first byte
-            // order (the common X11 ARGB layout).
-            for pixel in rgba.as_chunks::<4>().0 {
-                let alpha = pixel[3] as u32;
-                let r = (pixel[0] as u32 * alpha / 255) as u8;
-                let g = (pixel[1] as u32 * alpha / 255) as u8;
-                let b = (pixel[2] as u32 * alpha / 255) as u8;
-                if self.lsb_order {
-                    output.extend_from_slice(&[b, g, r, pixel[3]]);
-                } else {
-                    output.extend_from_slice(&[pixel[3], r, g, b]);
+        let mut output = vec![0u8; pixel_count * 4];
+        const MAX_BAND_BYTES: usize = 128 * 1024;
+        for rect in rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let rect_x = rect.x.max(0) as usize;
+            let rect_y = rect.y.max(0) as usize;
+            if rect_x >= width || rect_y >= self.height as usize {
+                continue;
+            }
+            let rect_width = (rect.width as usize).min(width - rect_x);
+            let rect_height = (rect.height as usize).min(self.height as usize - rect_y);
+            let rows_per_band = (MAX_BAND_BYTES / (rect_width * 4).max(1)).max(1);
+            let mut row_offset = 0usize;
+            while row_offset < rect_height {
+                let rows = rows_per_band.min(rect_height - row_offset);
+                for row in row_offset..row_offset + rows {
+                    let y = rect_y + row;
+                    let row_base = y * width;
+                    for x in rect_x..rect_x + rect_width {
+                        let index = (row_base + x) * 4;
+                        let pixel = &rgba[index..index + 4];
+                        let out = &mut output[index..index + 4];
+                        if self.argb {
+                            // 32-bit ARGB visual expects premultiplied BGRA in
+                            // LSB-first byte order (the common X11 ARGB layout).
+                            let alpha = pixel[3] as u32;
+                            let r = (pixel[0] as u32 * alpha / 255) as u8;
+                            let g = (pixel[1] as u32 * alpha / 255) as u8;
+                            let b = (pixel[2] as u32 * alpha / 255) as u8;
+                            if self.lsb_order {
+                                out.copy_from_slice(&[b, g, r, pixel[3]]);
+                            } else {
+                                out.copy_from_slice(&[pixel[3], r, g, b]);
+                            }
+                        } else if self.lsb_order {
+                            // 24-bit root visual with 32bpp ZPixmap typically
+                            // stores BGRX.
+                            out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 0]);
+                        } else {
+                            out.copy_from_slice(&[0, pixel[0], pixel[1], pixel[2]]);
+                        }
+                    }
                 }
-            }
-        } else if self.lsb_order {
-            // 24-bit root visual with 32bpp ZPixmap typically stores BGRX.
-            for pixel in rgba.as_chunks::<4>().0 {
-                output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0]);
-            }
-        } else {
-            for pixel in rgba.as_chunks::<4>().0 {
-                output.extend_from_slice(&[0, pixel[0], pixel[1], pixel[2]]);
+                row_offset += rows;
             }
         }
         Ok(output)
     }
 
-    fn upload_image(&mut self, data: &[u8]) -> Result<(), DriverError> {
+    fn upload_image(&self, data: &[u8], rects: &[Rectangle]) -> Result<(), DriverError> {
         let bytes_per_row = self.width as usize * 4;
         if bytes_per_row == 0 {
             return Ok(());
         }
+        if data.len() < bytes_per_row * self.height as usize {
+            return Err(overlay_error("put image", "pixel buffer is too small"));
+        }
+        // Upload only the non-transparent rectangles, and split large ones into
+        // bands. Uploading full-screen bands marks the whole screen damaged,
+        // and damage trackers such as x11vnc ignore rectangles larger than
+        // ~20000 px (treating them as hints for slow scanline polling), so a
+        // small presence pill could take seconds to reach the viewer.
+        const MAX_DAMAGE_AREA: usize = 16_000;
         // Keep each PutImage request comfortably below the X11 maximum request
         // size (65535 4-byte units).
         const MAX_BAND_BYTES: usize = 128 * 1024;
-        let rows_per_band = (MAX_BAND_BYTES / bytes_per_row).max(1);
-        let total_rows = self.height as usize;
-        let mut start_row = 0usize;
-        while start_row < total_rows {
-            let rows = rows_per_band.min(total_rows - start_row);
-            let byte_start = start_row * bytes_per_row;
-            let byte_end = (start_row + rows) * bytes_per_row;
-            if byte_end > data.len() {
-                return Err(overlay_error("put image", "pixel buffer is too small"));
+        for rect in rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
             }
-            self.conn
-                .put_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.window,
-                    self.gc,
-                    self.width.min(u16::MAX as u32) as u16,
-                    rows as u16,
-                    0,
-                    start_row as i16,
-                    0,
-                    self.depth,
-                    &data[byte_start..byte_end],
-                )
-                .map_err(|error| overlay_error("put image", error))?
-                .check()
-                .map_err(|error| overlay_error("put image", error))?;
-            start_row += rows;
+            let rect_x = rect.x.max(0) as usize;
+            let rect_y = rect.y.max(0) as usize;
+            if rect_x >= self.width as usize || rect_y >= self.height as usize {
+                continue;
+            }
+            let rect_width = (rect.width as usize).min(self.width as usize - rect_x);
+            let rect_height = (rect.height as usize).min(self.height as usize - rect_y);
+            if rect_width == 0 || rect_height == 0 {
+                continue;
+            }
+            let rect_bytes = rect_width * 4;
+            let rows_per_band = (MAX_DAMAGE_AREA / rect_width)
+                .max(1)
+                .min((MAX_BAND_BYTES / rect_bytes).max(1));
+            let mut row_offset = 0usize;
+            while row_offset < rect_height {
+                let rows = rows_per_band.min(rect_height - row_offset);
+                let mut band = Vec::with_capacity(rows * rect_bytes);
+                for row in row_offset..row_offset + rows {
+                    let start = ((rect_y + row) * self.width as usize + rect_x) * 4;
+                    band.extend_from_slice(&data[start..start + rect_bytes]);
+                }
+                self.conn
+                    .put_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.window,
+                        self.gc,
+                        rect_width as u16,
+                        rows as u16,
+                        rect_x as i16,
+                        (rect_y + row_offset) as i16,
+                        0,
+                        self.depth,
+                        &band,
+                    )
+                    .map_err(|error| overlay_error("put image", error))?;
+                row_offset += rows;
+            }
         }
         Ok(())
     }
@@ -556,9 +659,10 @@ fn create_argb_window(
     let aux = CreateWindowAux::new()
         .background_pixel(0)
         .border_pixel(0)
+        .backing_store(BackingStore::ALWAYS)
         .colormap(colormap)
         .override_redirect(1)
-        .event_mask(EventMask::NO_EVENT);
+        .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY);
     if let Err(error) = conn
         .create_window(
             32,
@@ -612,8 +716,6 @@ fn configure_window_properties(
         u32::from(AtomEnum::WM_HINTS),
         &[3u32, 0, 1, 0, 0, 0, 0, 0, 0],
     )
-    .map_err(|error| overlay_error("WM_HINTS", error))?
-    .check()
     .map_err(|error| overlay_error("WM_HINTS", error))?;
 
     conn.change_property8(
@@ -623,8 +725,6 @@ fn configure_window_properties(
         u32::from(AtomEnum::STRING),
         b"ridealong-overlay",
     )
-    .map_err(|error| overlay_error("WM_NAME", error))?
-    .check()
     .map_err(|error| overlay_error("WM_NAME", error))?;
 
     let utf8_string = intern("UTF8_STRING")?;
@@ -636,8 +736,6 @@ fn configure_window_properties(
         utf8_string,
         b"ridealong-overlay",
     )
-    .map_err(|error| overlay_error("_NET_WM_NAME", error))?
-    .check()
     .map_err(|error| overlay_error("_NET_WM_NAME", error))?;
 
     conn.change_property8(
@@ -647,8 +745,6 @@ fn configure_window_properties(
         u32::from(AtomEnum::STRING),
         b"ridealong-overlay\0RideAlongOverlay\0",
     )
-    .map_err(|error| overlay_error("WM_CLASS", error))?
-    .check()
     .map_err(|error| overlay_error("WM_CLASS", error))?;
 
     conn.change_property32(
@@ -658,8 +754,6 @@ fn configure_window_properties(
         u32::from(AtomEnum::CARDINAL),
         &[std::process::id()],
     )
-    .map_err(|error| overlay_error("_NET_WM_PID", error))?
-    .check()
     .map_err(|error| overlay_error("_NET_WM_PID", error))?;
 
     let window_type = intern("_NET_WM_WINDOW_TYPE")?;
@@ -671,8 +765,6 @@ fn configure_window_properties(
         u32::from(AtomEnum::ATOM),
         &[notification],
     )
-    .map_err(|error| overlay_error("_NET_WM_WINDOW_TYPE", error))?
-    .check()
     .map_err(|error| overlay_error("_NET_WM_WINDOW_TYPE", error))?;
 
     let net_wm_state = intern("_NET_WM_STATE")?;
@@ -684,11 +776,50 @@ fn configure_window_properties(
         u32::from(AtomEnum::ATOM),
         &[above],
     )
-    .map_err(|error| overlay_error("_NET_WM_STATE", error))?
-    .check()
     .map_err(|error| overlay_error("_NET_WM_STATE", error))?;
 
     Ok(())
+}
+
+/// Top edge for the presence pill. Uses _NET_WORKAREA when a panel reserves
+/// space at the top of the screen; otherwise 12 px from the screen top.
+fn detect_pill_top(conn: &RustConnection, root: Window) -> i32 {
+    let Ok(cookie) = conn.intern_atom(false, b"_NET_WORKAREA") else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(cookie) = conn.get_property(
+        false,
+        root,
+        reply.atom,
+        AtomEnum::CARDINAL,
+        0,
+        4,
+    ) else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Ok(property) = cookie.reply() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let Some(values) = property.value32() else {
+        return PRESENCE_PILL_TOP;
+    };
+    let mut values = values;
+    let x = values.next().unwrap_or(0) as i64;
+    let y = values.next().unwrap_or(0) as i64;
+    let width = values.next().unwrap_or(0) as i64;
+    let height = values.next().unwrap_or(0) as i64;
+    if x < 0 || y <= 0 || width <= 0 || height <= 0 || y > i32::MAX as i64 {
+        return PRESENCE_PILL_TOP;
+    }
+    let top = y + 8;
+    if top > i32::MAX as i64 {
+        PRESENCE_PILL_TOP
+    } else {
+        top as i32
+    }
 }
 
 fn find_argb_visual(screen: &x11rb::protocol::xproto::Screen) -> Option<u32> {
@@ -723,52 +854,25 @@ fn has_compositing_manager(conn: &RustConnection, screen_num: usize, _root: Wind
 }
 
 fn bounding_rects_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<Rectangle> {
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    if rgba.len() < width_usize * height_usize * 4 {
-        return Vec::new();
-    }
-    let mut rects: Vec<Rectangle> = Vec::new();
-    let mut active: HashMap<(u16, u16), usize> = HashMap::new();
-    for y in 0..height_usize {
-        let row_start = y * width_usize * 4;
-        let mut runs: Vec<(u16, u16)> = Vec::new();
-        let mut x = 0usize;
-        while x < width_usize {
-            if rgba[row_start + x * 4 + 3] == 0 {
-                x += 1;
-                continue;
+    opaque_bounding_rects(width, height, rgba)
+        .into_iter()
+        .filter_map(|rect| {
+            if rect.x < 0 || rect.y < 0 {
+                return None;
             }
-            let start = x;
-            while x < width_usize && rgba[row_start + x * 4 + 3] != 0 {
-                x += 1;
+            let x = i16::try_from(rect.x).ok()?;
+            let y = i16::try_from(rect.y).ok()?;
+            let width = u16::try_from(rect.width).ok()?;
+            let height = u16::try_from(rect.height).ok()?;
+            if width == 0 || height == 0 {
+                return None;
             }
-            let run_width = (x - start).min(u16::MAX as usize) as u16;
-            runs.push((start.min(u16::MAX as usize) as u16, run_width));
-        }
-        let mut next_active: HashMap<(u16, u16), usize> = HashMap::new();
-        for (run_x, run_width) in runs {
-            if let Some(&index) = active.get(&(run_x, run_width)) {
-                let rect = &mut rects[index];
-                if rect.y as i64 + rect.height as i64 == y as i64 {
-                    rect.height = rect.height.saturating_add(1);
-                    next_active.insert((run_x, run_width), index);
-                    continue;
-                }
-            }
-            let index = rects.len();
-            rects.push(Rectangle {
-                x: run_x as i16,
-                y: y.min(i16::MAX as usize) as i16,
-                width: run_width,
-                height: 1,
-            });
-            next_active.insert((run_x, run_width), index);
-        }
-        active = next_active;
-    }
-    rects
+            Some(Rectangle {
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect()
 }

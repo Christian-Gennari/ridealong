@@ -7,6 +7,20 @@
 export const DEFAULT_DESKTOP_SOCK =
   process.env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock";
 
+export const PRESENCE_MODES = Object.freeze(["minimal", "full", "off"]);
+
+export function defaultPresenceMode(hostMode = false) {
+  return hostMode ? "minimal" : "full";
+}
+
+// RIDEALONG_PRESENCE = minimal | full | off. Unknown values fall back to the
+// mode default: minimal for host takeover, full for the container desktop.
+export function normalizePresenceMode(value, { hostMode = false } = {}) {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (PRESENCE_MODES.includes(raw)) return raw;
+  return defaultPresenceMode(hostMode);
+}
+
 export const DESKTOP_ERROR = Object.freeze({
   CONTROL_LOCKED: "control_locked",
   STALE_REF: "stale_ref",
@@ -63,6 +77,7 @@ export const DESKTOP_METHODS = Object.freeze([
   "overlay_cursor",
   "overlay_status",
   "overlay_bar",
+  "overlay_presence",
   "frame_delta",
   "wait_for_change",
   "actions_batch",

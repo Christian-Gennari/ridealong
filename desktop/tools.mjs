@@ -24,6 +24,139 @@ const coordProps = {
   y: { type: "number", description: "Virtual desktop Y pixel from the top edge of the primary screen." },
 };
 
+const screenshotProp = {
+  type: "boolean",
+  description: "When true, wait for the screen to settle after this action and return the post-action screenshot in this same reply (same PNG image and size format as desktop_screenshot). Default false. Pass screenshot:true to verify an action in one call.",
+};
+
+const settleMsProp = {
+  type: "integer",
+  minimum: 0,
+  maximum: 5000,
+  description: "Maximum milliseconds to wait for the screen to settle before the screenshot (clamped to 50-600 ms). Defaults to smart change detection up to 600 ms. Used only when screenshot is true.",
+};
+
+const screenshotScaleProp = {
+  type: "number",
+  exclusiveMinimum: 0,
+  maximum: 4,
+  description: "Output scale for the screenshot when screenshot is true (same as desktop_screenshot scale).",
+};
+
+const VERIFY_HINT = " Pass screenshot:true to wait for the screen to settle and return the post-action screenshot in the same reply.";
+const SCREENSHOT_MUTATING_TOOLS = new Set([
+  "desktop_click",
+  "desktop_double_click",
+  "desktop_right_click",
+  "desktop_type",
+  "desktop_key",
+  "desktop_scroll",
+  "desktop_drag",
+  "desktop_actions",
+  "desktop_launch",
+  "desktop_focus",
+]);
+
+const SNAPSHOT_KEEP_ROLES = new Set(["application", "window", "frame"]);
+const SNAPSHOT_SENTINEL_COORD = -100000;
+
+const hasSnapshotContent = (node) => Boolean(
+  (typeof node.name === "string" && node.name.trim())
+  || (typeof node.text === "string" && node.text.trim())
+  || (Array.isArray(node.actions) && node.actions.length > 0),
+);
+
+const isHiddenSnapshotNode = (node) => {
+  const states = Array.isArray(node.states) ? node.states : [];
+  const invisible = states.length > 0
+    && !states.includes("visible")
+    && !states.includes("showing");
+  const bounds = node.bounds;
+  const offscreen = Boolean(bounds && (
+    !(Number(bounds.width) > 0)
+    || !(Number(bounds.height) > 0)
+    || Number(bounds.x) <= SNAPSHOT_SENTINEL_COORD
+    || Number(bounds.y) <= SNAPSHOT_SENTINEL_COORD
+  ));
+  return invisible || offscreen;
+};
+
+// Drop empty layout/decoration nodes and invisible widgets from a driver
+// snapshot tree. Element refs stay unchanged; children of dropped nodes are
+// reattached to their nearest kept ancestor so parentRef never dangles.
+export function trimSnapshot(snapshot, { includeHidden = false } = {}) {
+  if (includeHidden) return snapshot;
+  if (!snapshot || typeof snapshot !== "object" || !Array.isArray(snapshot.tree)) return snapshot;
+  const tree = snapshot.tree.filter((node) => {
+    if (!node || typeof node !== "object") return false;
+    if (SNAPSHOT_KEEP_ROLES.has(node.role)) return true;
+    if (!hasSnapshotContent(node)) return false;
+    return !isHiddenSnapshotNode(node);
+  });
+  if (tree.length === snapshot.tree.length) return snapshot;
+  const byRef = new Map();
+  for (const node of snapshot.tree) {
+    if (node && typeof node === "object" && typeof node.ref === "string") byRef.set(node.ref, node);
+  }
+  const keptRefs = new Set(tree.map((node) => node.ref).filter((ref) => typeof ref === "string"));
+  const nearestKeptParent = (ref) => {
+    let current = byRef.get(ref)?.parentRef;
+    const seen = new Set();
+    while (typeof current === "string" && current && !seen.has(current)) {
+      if (keptRefs.has(current)) return current;
+      seen.add(current);
+      current = byRef.get(current)?.parentRef;
+    }
+    return undefined;
+  };
+  const trimmed = tree.map((node) => {
+    const parent = nearestKeptParent(node.ref);
+    if (parent) {
+      if (node.parentRef === parent) return node;
+      return { ...node, parentRef: parent };
+    }
+    if (Object.prototype.hasOwnProperty.call(node, "parentRef")) {
+      const { parentRef: _dropped, ...rest } = node;
+      return rest;
+    }
+    return node;
+  });
+  return { ...snapshot, tree: trimmed };
+}
+
+const SETTLE_MIN_MS = 50;
+const SETTLE_MAX_MS = 600;
+const SETTLE_QUIET_MS = 120;
+const SETTLE_POLL_MS = 25;
+
+const presenceShort = (value, limit = 28) => {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+};
+
+// Short human labels for the host/container presence pill. Never put typed
+// text, clipboard contents or other user data in these strings.
+export const DESKTOP_PRESENCE_LABELS = Object.freeze({
+  desktop_click: (args) => {
+    if (Number(args?.clickCount) === 2) return "Double-clicking on the desktop";
+    if (args?.button === "right") return "Right-clicking on the desktop";
+    return "Clicking on the desktop";
+  },
+  desktop_double_click: () => "Double-clicking on the desktop",
+  desktop_right_click: () => "Right-clicking on the desktop",
+  desktop_drag: () => "Dragging",
+  desktop_scroll: () => "Scrolling",
+  desktop_type: () => "Typing on the desktop",
+  desktop_key: (args) => {
+    const key = Array.isArray(args?.key) ? args.key.join("+") : args?.key;
+    return `Pressing ${presenceShort(key, 16)}`;
+  },
+  desktop_launch: (args) => `Opening ${presenceShort(args?.app, 28)}`,
+  desktop_focus: () => "Focusing a window",
+  desktop_close_window: () => "Closing a window",
+  desktop_actions: (args) => `Running ${Array.isArray(args?.actions) ? args.actions.length : 0} desktop actions`,
+});
+
 export const DESKTOP_TOOLS = [
   {
     name: "desktop_capabilities",
@@ -35,7 +168,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_snapshot",
-    description: "Read the current desktop accessibility tree and window list. Elements carry a short-lived ref usable by desktop_click; stale refs fail with stale_ref, so re-snapshot when that happens.",
+    description: "Read the current desktop accessibility tree and window list. Elements carry a short-lived ref usable by desktop_click; stale refs fail with stale_ref, so re-snapshot when that happens. Empty layout nodes and hidden or off-screen widgets are omitted unless includeHidden is true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -71,7 +204,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_click",
-    description: "Click at desktop pixel coordinates or on an accessibility element ref from desktop_snapshot.",
+    description: "Click at desktop pixel coordinates or on an accessibility element ref from desktop_snapshot." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -81,6 +214,9 @@ export const DESKTOP_TOOLS = [
         button: { type: "string", enum: ["left", "middle", "right"], description: "Mouse button (default left)." },
         clickCount: { type: "integer", minimum: 1, maximum: 3, description: "Number of clicks (default 1)." },
         modifiers: { type: "array", items: { type: "string" }, description: "Held modifiers such as ctrl or shift." },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       anyOf: [
         { required: ["x", "y"] },
@@ -90,7 +226,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_double_click",
-    description: "Double-click at desktop pixel coordinates or on an accessibility element ref.",
+    description: "Double-click at desktop pixel coordinates or on an accessibility element ref." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -99,6 +235,9 @@ export const DESKTOP_TOOLS = [
         ref: { type: "string", description: "Element ref from the latest desktop_snapshot." },
         button: { type: "string", enum: ["left", "middle", "right"], description: "Mouse button (default left)." },
         modifiers: { type: "array", items: { type: "string" } },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       anyOf: [
         { required: ["x", "y"] },
@@ -108,7 +247,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_right_click",
-    description: "Right-click at desktop pixel coordinates or on an accessibility element ref.",
+    description: "Right-click at desktop pixel coordinates or on an accessibility element ref." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -116,6 +255,9 @@ export const DESKTOP_TOOLS = [
         ...coordProps,
         ref: { type: "string", description: "Element ref from the latest desktop_snapshot." },
         modifiers: { type: "array", items: { type: "string" } },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       anyOf: [
         { required: ["x", "y"] },
@@ -138,7 +280,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_drag",
-    description: "Drag from one desktop point to another with a held mouse button.",
+    description: "Drag from one desktop point to another with a held mouse button." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -159,12 +301,15 @@ export const DESKTOP_TOOLS = [
         toY: { type: "number" },
         durationMs: { type: "integer", minimum: 0, maximum: 30000 },
         button: { type: "string", enum: ["left", "middle", "right"] },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
     },
   },
   {
     name: "desktop_scroll",
-    description: "Scroll at the current pointer position or at desktop pixel coordinates. Positive deltaY scrolls down, positive deltaX scrolls right.",
+    description: "Scroll at the current pointer position or at desktop pixel coordinates. Positive deltaY scrolls down, positive deltaX scrolls right." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -172,31 +317,40 @@ export const DESKTOP_TOOLS = [
         ...coordProps,
         deltaX: { type: "number", description: "Horizontal scroll pixels." },
         deltaY: { type: "number", description: "Vertical scroll pixels." },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
     },
   },
   {
     name: "desktop_type",
-    description: "Type text into the focused window. Uses keyboard input, or clipboard paste when requested or when the keyboard layout cannot emit the text.",
+    description: "Type text into the focused window. Uses keyboard input, or clipboard paste when requested or when the keyboard layout cannot emit the text." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
         sessionId: sessionProp,
         text: { type: "string", description: "Text to type." },
         method: { type: "string", enum: ["auto", "keyboard", "clipboard"], description: "Input method (default auto)." },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       required: ["text"],
     },
   },
   {
     name: "desktop_key",
-    description: "Press a named key or key combination, for example \"Enter\", \"Escape\", \"F5\" or \"Ctrl+Shift+T\". Key names are validated against a fixed table.",
+    description: "Press a named key or key combination, for example \"Enter\", \"Escape\", \"F5\" or \"Ctrl+Shift+T\". Key names are validated against a fixed table." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
         sessionId: sessionProp,
         key: { type: "string", description: "Key name or combination joined with '+'." },
         durationMs: { type: "integer", minimum: 0, maximum: 10000, description: "Optional hold duration." },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       required: ["key"],
     },
@@ -211,12 +365,15 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_focus",
-    description: "Focus a desktop window by id.",
+    description: "Focus a desktop window by id." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
         sessionId: sessionProp,
         windowId: windowIdProp,
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       required: ["windowId"],
     },
@@ -235,7 +392,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_launch",
-    description: "Launch an allowed native application as an argv array (never a shell string) inside this session's process group, scratch home and desktop environment. Returns pid and pgid.",
+    description: "Launch an allowed native application as an argv array (never a shell string) inside this session's process group, private desktop environment and scratch home. Returns pid and pgid." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -244,6 +401,9 @@ export const DESKTOP_TOOLS = [
         args: { type: "array", items: { type: "string" }, description: "Argument array; no shell expansion is performed." },
         cwd: { type: "string", description: "Optional working directory." },
         env: { type: "object", additionalProperties: { type: "string" }, description: "Optional extra environment variables." },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       required: ["app"],
     },
@@ -273,7 +433,7 @@ export const DESKTOP_TOOLS = [
   },
   {
     name: "desktop_actions",
-    description: "Run 1 to 64 desktop input actions in one ordered batch (click, move, drag, scroll, type, key or bounded wait). Every action is validated and policy checked before the batch starts; the whole batch is refused if any action is blocked.",
+    description: "Run 1 to 64 desktop input actions in one ordered batch (click, move, drag, scroll, type, key or bounded wait). Every action is validated and policy checked before the batch starts; the whole batch is refused if any action is blocked." + VERIFY_HINT,
     inputSchema: {
       type: "object",
       properties: {
@@ -318,6 +478,9 @@ export const DESKTOP_TOOLS = [
             required: ["type"],
           },
         },
+        screenshot: screenshotProp,
+        settleMs: settleMsProp,
+        scale: screenshotScaleProp,
       },
       required: ["actions"],
     },
@@ -482,6 +645,7 @@ export function createDesktopToolHandler({
   onTutoringChange,
   onStop,
   onReadSteering,
+  sessionLabel,
   sessionId: defaultSessionId,
 } = {}) {
   if (!driver || (
@@ -506,6 +670,68 @@ export function createDesktopToolHandler({
   const callDriverMethod = (clientMethod, rpcMethod, params, options) => {
     if (typeof driver[clientMethod] === "function") return driver[clientMethod](params, options);
     return callDriver(rpcMethod, params, options);
+  };
+
+  const presenceAgent = () => {
+    try {
+      if (typeof sessionLabel === "function") return String(sessionLabel() || "Agent").slice(0, 32);
+      if (typeof sessionLabel === "string" && sessionLabel.trim()) return sessionLabel.trim().slice(0, 32);
+    } catch { /* fall back to the generic agent name */ }
+    return "Agent";
+  };
+
+  // Fire-and-forget, best-effort presence update. Failures never affect the tool.
+  const sendPresence = (sessionId, action, { point } = {}) => {
+    if (typeof action !== "string" || !action.trim()) return;
+    try {
+      const params = {
+        ...(sessionId ? { sessionId } : {}),
+        agent: presenceAgent(),
+        action: action.trim().slice(0, 64),
+      };
+      if (point && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y))) {
+        params.x = Math.round(Number(point.x));
+        params.y = Math.round(Number(point.y));
+        params.ripple = true;
+      }
+      const pending = typeof driver.overlayPresence === "function"
+        ? driver.overlayPresence(params)
+        : callDriver("overlay_presence", params);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch { /* presence never fails an action */ }
+  };
+
+  const presencePoint = (params, result, { end = false } = {}) => {
+    const pick = (object, xKey, yKey) => {
+      if (!object || typeof object !== "object") return null;
+      const x = Number(object[xKey]);
+      const y = Number(object[yKey]);
+      return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+    };
+    if (result && typeof result === "object") {
+      const fromResult = end
+        ? pick(result, "toX", "toY")
+        : pick(result, "x", "y");
+      if (fromResult) return fromResult;
+    }
+    if (end) return pick(params, "toX", "toY");
+    if (Object.prototype.hasOwnProperty.call(params || {}, "x")) return pick(params, "x", "y");
+    return null;
+  };
+
+  const presencePointForActions = (actions) => {
+    for (let index = actions.length - 1; index >= 0; index -= 1) {
+      const action = actions[index];
+      if (action?.type === "click") {
+        const point = presencePoint(action, null);
+        if (point) return point;
+      }
+      if (action?.type === "drag") {
+        const point = presencePoint(action, null, { end: true });
+        if (point) return point;
+      }
+    }
+    return null;
   };
 
   const localTutoring = new Set();
@@ -533,6 +759,107 @@ export function createDesktopToolHandler({
       if (typeof token === "string" && token) params.leaseToken = token;
     }
     return params;
+  };
+
+  const parseScreenshotScale = (value) => {
+    if (value === undefined) return undefined;
+    const scale = Number(value);
+    if (!Number.isFinite(scale) || scale <= 0 || scale > 4) {
+      throw invalid("scale must be a number above 0 and at most 4");
+    }
+    return scale;
+  };
+
+  const parseSettleMs = (value) => {
+    if (value === undefined) return SETTLE_MAX_MS;
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric < 0) {
+      throw invalid("settleMs must be a non-negative number");
+    }
+    return Math.max(SETTLE_MIN_MS, Math.min(SETTLE_MAX_MS, Math.round(numeric)));
+  };
+
+  const parseScreenshotParams = (args, { sessionId, allowTargetOptions = true } = {}) => {
+    const params = {};
+    if (sessionId) params.sessionId = sessionId;
+    if (allowTargetOptions && args.windowId !== undefined) {
+      params.windowId = requireWindowId(args.windowId);
+    }
+    if (allowTargetOptions && args.region !== undefined) {
+      if (!args.region || typeof args.region !== "object" || Array.isArray(args.region)) {
+        throw invalid("region must be an object with x, y, width and height");
+      }
+      const { x, y } = validateCoords(args.region.x, args.region.y);
+      const width = Number(args.region.width);
+      const height = Number(args.region.height);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        throw invalid("region width and height must be positive numbers");
+      }
+      params.region = { x, y, width: Math.round(width), height: Math.round(height) };
+    }
+    if (args.scale !== undefined) params.scale = parseScreenshotScale(args.scale);
+    return params;
+  };
+
+  const screenshotContent = async (params) => {
+    const result = await callDriver("screenshot", params);
+    const data = result?.data ?? result?.image ?? result?.base64 ?? result?.png;
+    if (typeof data !== "string" || !data) {
+      throw new DesktopError(DESKTOP_ERROR.DRIVER_UNAVAILABLE, "desktop driver returned no screenshot image data");
+    }
+    const derived = pngDimensions(data);
+    const width = Number.isFinite(Number(result?.width)) && Number(result.width) > 0
+      ? Number(result.width)
+      : derived?.width;
+    const height = Number.isFinite(Number(result?.height)) && Number(result.height) > 0
+      ? Number(result.height)
+      : derived?.height;
+    const dimensions = width && height ? `${width}x${height} pixels` : "unknown pixel dimensions";
+    const mimeType = typeof result?.mimeType === "string" && result.mimeType
+      ? result.mimeType
+      : "image/png";
+    return [
+      { type: "image", data, mimeType },
+      { type: "text", text: `Screenshot ${dimensions}${params.windowId !== undefined ? ` (window ${params.windowId})` : ""}` },
+    ];
+  };
+
+  const settleScreen = async (sessionId, budgetMs) => {
+    const started = Date.now();
+    let changed = false;
+    let waits = 0;
+    const canWait = typeof driver.waitForChange === "function"
+      || typeof driver.request === "function"
+      || typeof driver.call === "function";
+    if (canWait) {
+      while (true) {
+        const remaining = budgetMs - (Date.now() - started);
+        if (remaining <= 0) break;
+        const windowMs = Math.min(SETTLE_QUIET_MS, remaining);
+        if (windowMs < 1) break;
+        let result;
+        try {
+          result = await callDriverMethod("waitForChange", "wait_for_change", {
+            sessionId,
+            timeoutMs: Math.max(1, Math.round(windowMs)),
+            pollMs: SETTLE_POLL_MS,
+            minChangedPixels: 1,
+          }, { timeoutMs: Math.max(500, Math.round(windowMs) + 1500) });
+        } catch {
+          break;
+        }
+        waits += 1;
+        if (result?.changed === true) {
+          changed = true;
+          continue;
+        }
+        break;
+      }
+    }
+    const elapsed = Date.now() - started;
+    const minimum = Math.min(SETTLE_MIN_MS, budgetMs);
+    if (elapsed < minimum) await sleep(minimum - elapsed);
+    return { waitedMs: Math.max(minimum, Date.now() - started), changed, waits };
   };
 
   const normalizeWindowId = (value) => {
@@ -750,53 +1077,14 @@ export function createDesktopToolHandler({
         params.maxDepth = depth;
       }
       if (args.includeHidden !== undefined) params.includeHidden = Boolean(args.includeHidden);
-      return jsonContent(await callDriver("snapshot", params));
+      const snapshot = await callDriver("snapshot", params);
+      return jsonContent(trimSnapshot(snapshot, { includeHidden: Boolean(args.includeHidden) }));
     },
 
     async desktop_screenshot(args) {
       const sessionId = resolveSessionId(args, { required: false });
-      const params = {};
-      if (sessionId) params.sessionId = sessionId;
-      if (args.windowId !== undefined) params.windowId = requireWindowId(args.windowId);
-      if (args.region !== undefined) {
-        if (!args.region || typeof args.region !== "object" || Array.isArray(args.region)) {
-          throw invalid("region must be an object with x, y, width and height");
-        }
-        const { x, y } = validateCoords(args.region.x, args.region.y);
-        const width = Number(args.region.width);
-        const height = Number(args.region.height);
-        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-          throw invalid("region width and height must be positive numbers");
-        }
-        params.region = { x, y, width: Math.round(width), height: Math.round(height) };
-      }
-      if (args.scale !== undefined) {
-        const scale = Number(args.scale);
-        if (!Number.isFinite(scale) || scale <= 0 || scale > 4) throw invalid("scale must be a number above 0 and at most 4");
-        params.scale = scale;
-      }
-      const result = await callDriver("screenshot", params);
-      const data = result?.data ?? result?.image ?? result?.base64 ?? result?.png;
-      if (typeof data !== "string" || !data) {
-        throw new DesktopError(DESKTOP_ERROR.DRIVER_UNAVAILABLE, "desktop driver returned no screenshot image data");
-      }
-      const derived = pngDimensions(data);
-      const width = Number.isFinite(Number(result?.width)) && Number(result.width) > 0
-        ? Number(result.width)
-        : derived?.width;
-      const height = Number.isFinite(Number(result?.height)) && Number(result.height) > 0
-        ? Number(result.height)
-        : derived?.height;
-      const dimensions = width && height ? `${width}x${height} pixels` : "unknown pixel dimensions";
-      const mimeType = typeof result?.mimeType === "string" && result.mimeType
-        ? result.mimeType
-        : "image/png";
-      return {
-        content: [
-          { type: "image", data, mimeType },
-          { type: "text", text: `Screenshot ${dimensions}${params.windowId !== undefined ? ` (window ${params.windowId})` : ""}` },
-        ],
-      };
+      const params = parseScreenshotParams(args, { sessionId, allowTargetOptions: true });
+      return { content: await screenshotContent(params) };
     },
 
     async desktop_click(args) {
@@ -804,7 +1092,11 @@ export function createDesktopToolHandler({
       const params = await withLease({ sessionId, ...parsePointOrRef(args) });
       if (params.button === undefined) params.button = "left";
       if (params.clickCount === undefined) params.clickCount = 1;
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_double_click(args) {
@@ -816,7 +1108,11 @@ export function createDesktopToolHandler({
         button: parsed.button || "left",
         clickCount: 2,
       });
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_double_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_right_click(args) {
@@ -828,7 +1124,11 @@ export function createDesktopToolHandler({
         button: "right",
         clickCount: 1,
       });
-      return jsonContent(await callDriver("click", params));
+      const result = await callDriver("click", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_right_click(args), {
+        point: presencePoint(params, result),
+      });
+      return jsonContent(result);
     },
 
     async desktop_move(args) {
@@ -874,7 +1174,11 @@ export function createDesktopToolHandler({
         }
         params.durationMs = Math.round(durationMs);
       }
-      return jsonContent(await callDriver("drag", params));
+      const result = await callDriver("drag", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_drag(args), {
+        point: presencePoint(params, result, { end: true }),
+      });
+      return jsonContent(result);
     },
 
     async desktop_scroll(args) {
@@ -893,7 +1197,9 @@ export function createDesktopToolHandler({
       params.deltaX = Math.round(nx);
       params.deltaY = Math.round(ny);
       await withLease(params);
-      return jsonContent(await callDriver("scroll", params));
+      const result = await callDriver("scroll", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_scroll(args));
+      return jsonContent(result);
     },
 
     async desktop_type(args) {
@@ -920,6 +1226,7 @@ export function createDesktopToolHandler({
         const written = resultClipboard?.writtenText ?? result.writtenText ?? text;
         recordClipboard(sessionId, prev, written);
       }
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_type(args));
       return jsonContent(result);
     },
 
@@ -934,7 +1241,9 @@ export function createDesktopToolHandler({
         }
         params.durationMs = Math.round(durationMs);
       }
-      return jsonContent(await callDriver("key", params));
+      const result = await callDriver("key", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_key(args));
+      return jsonContent(result);
     },
 
     async desktop_windows(args) {
@@ -969,7 +1278,9 @@ export function createDesktopToolHandler({
         sessionId,
         windowId,
       });
-      return jsonContent(await callDriver("focus_window", params));
+      const result = await callDriver("focus_window", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_focus(args));
+      return jsonContent(result);
     },
 
     async desktop_close_window(args) {
@@ -980,7 +1291,9 @@ export function createDesktopToolHandler({
         sessionId,
         windowId,
       });
-      return jsonContent(await callDriver("close_window", params));
+      const result = await callDriver("close_window", params);
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_close_window(args));
+      return jsonContent(result);
     },
 
     async desktop_launch(args) {
@@ -1000,6 +1313,7 @@ export function createDesktopToolHandler({
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.env !== undefined ? { env: args.env } : {}),
       });
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_launch(args));
       return jsonContent(launched);
     },
 
@@ -1046,7 +1360,11 @@ export function createDesktopToolHandler({
       const params = await withLease({ sessionId, actions });
       const waitMs = actions.reduce((sum, action) => sum + (action.type === "wait" ? action.ms : 0), 0);
       const timeoutMs = Math.min(360000, 30000 + waitMs * 2 + actions.length * 500);
-      return jsonContent(await callDriverMethod("actionsBatch", "actions_batch", params, { timeoutMs }));
+      const result = await callDriverMethod("actionsBatch", "actions_batch", params, { timeoutMs });
+      sendPresence(sessionId, DESKTOP_PRESENCE_LABELS.desktop_actions(args), {
+        point: presencePointForActions(actions),
+      });
+      return jsonContent(result);
     },
 
     async desktop_wait_for_change(args) {
@@ -1290,7 +1608,37 @@ export function createDesktopToolHandler({
         );
       }
     }
-    return fn(args);
+    const wantsScreenshot = SCREENSHOT_MUTATING_TOOLS.has(name) && args.screenshot === true;
+    if (SCREENSHOT_MUTATING_TOOLS.has(name)) {
+      if (args.screenshot !== undefined && typeof args.screenshot !== "boolean") {
+        throw invalid("screenshot must be a boolean");
+      }
+      if (args.screenshot === true) {
+        parseSettleMs(args.settleMs);
+        if (args.scale !== undefined) parseScreenshotScale(args.scale);
+      }
+    }
+    const result = await fn(args);
+    if (!wantsScreenshot) return result;
+    const sessionId = resolveSessionId(args, { required: false });
+    const budgetMs = parseSettleMs(args.settleMs);
+    const settle = await settleScreen(sessionId, budgetMs);
+    const shotParams = parseScreenshotParams(
+      { scale: args.scale },
+      { sessionId, allowTargetOptions: false },
+    );
+    try {
+      const content = Array.isArray(result?.content) ? [...result.content] : [];
+      content.push(...await screenshotContent(shotParams));
+      return { ...result, content };
+    } catch (err) {
+      const content = Array.isArray(result?.content) ? [...result.content] : [];
+      content.push({
+        type: "text",
+        text: `Screenshot after action failed after ${settle.waitedMs} ms: ${err?.message || String(err)}`,
+      });
+      return { ...result, content };
+    }
   };
 
   handle.tools = DESKTOP_TOOLS;

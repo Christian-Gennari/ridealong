@@ -11,9 +11,18 @@ import { fileURLToPath } from "node:url";
 import webpush from "web-push";
 import { WebSocketServer } from "ws";
 import { createDesktopClient } from "../desktop/client.mjs";
+import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 import { createLedgerStore } from "../shared/ledger.mjs";
 import { isValidStrictness } from "../shared/policy.mjs";
-import { SESSION_STATUS, retryWithBackoff, sleep } from "../shared/session-runtime.mjs";
+import {
+  SESSION_STATUS,
+  findPidsByEnvMarker,
+  killPids,
+  killProcessGroup,
+  retryWithBackoff,
+  sleep,
+} from "../shared/session-runtime.mjs";
+import { isSafeSessionBusSocket, sessionBusSocketPath } from "../shared/session-bus.mjs";
 import {
   FRAME_HEADER_BYTES,
   FRAME_KIND,
@@ -36,6 +45,7 @@ const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
 const HOST_MODE = process.env.HOST_MODE === "1" || process.env.RIDEALONG_MODE === "host";
+const PRESENCE = normalizePresenceMode(process.env.RIDEALONG_PRESENCE, { hostMode: HOST_MODE });
 const strictnessFile = (() => {
   if (process.env.RIDEALONG_STRICTNESS_FILE) return process.env.RIDEALONG_STRICTNESS_FILE;
   const dirs = [
@@ -146,28 +156,34 @@ const sessionTabsList = (session) => [...new Set([
 ].filter((t) => typeof t === "string" && TARGET_RE.test(t)))];
 const persistSession = (session, overrides = {}) => {
   if (!session?.id) return null;
+  // Desktop adapters own pids, pgids, windows, scratchDirs, clipboard and the
+  // session bus in the ledger. A heartbeat must not wipe them.
+  let existing = null;
+  try { existing = ledgerStore.read(session.id); } catch { existing = null; }
+  const prev = existing && typeof existing === "object" && !Array.isArray(existing) ? existing : {};
   const record = {
+    ...prev,
     v: 1,
     id: session.id,
     label: session.label,
     mode: state.mode,
     status: session.status ?? SESSION_STATUS.ACTIVE,
-    createdAt: session.createdAt ?? session.seen ?? Date.now(),
+    createdAt: prev.createdAt ?? session.createdAt ?? session.seen ?? Date.now(),
     updatedAt: Date.now(),
     closingAt: session.closingAt ?? null,
     target: session.target ?? null,
     tabs: sessionTabsList(session),
-    pids: session.pids ?? [],
-    pgids: session.pgids ?? [],
-    windows: session.windows ?? [],
-    inputState: session.inputState ?? { keys: [], buttons: [], drag: null },
-    overlays: session.overlays ?? [],
-    scratchDirs: session.scratchDirs ?? [],
-    clipboard: session.clipboard ?? null,
-    portals: session.portals ?? [],
+    pids: Array.isArray(prev.pids) ? prev.pids : (session.pids ?? []),
+    pgids: Array.isArray(prev.pgids) ? prev.pgids : (session.pgids ?? []),
+    windows: Array.isArray(prev.windows) ? prev.windows : (session.windows ?? []),
+    inputState: prev.inputState ?? session.inputState ?? { keys: [], buttons: [], drag: null },
+    overlays: Array.isArray(prev.overlays) ? prev.overlays : (session.overlays ?? []),
+    scratchDirs: Array.isArray(prev.scratchDirs) ? prev.scratchDirs : (session.scratchDirs ?? []),
+    clipboard: prev.clipboard ?? session.clipboard ?? null,
+    portals: Array.isArray(prev.portals) ? prev.portals : (session.portals ?? []),
     turns: state.turns.filter((t) => t.session === session.id).map((t) => t.id),
-    closeAttempts: session.closeAttempts ?? 0,
-    incidents: session.incidents ?? [],
+    closeAttempts: session.closeAttempts ?? prev.closeAttempts ?? 0,
+    incidents: session.incidents ?? prev.incidents ?? [],
     ...overrides,
   };
   return ledgerWrite(record);
@@ -326,9 +342,69 @@ const recordIncident = (session, message) => {
   console.error(`teardown ${session.id}: ${message}`);
   session.incidents = [...(session.incidents ?? []), { at: Date.now(), message }];
 };
+const safeSessionScratchDir = (dir) => {
+  if (typeof dir !== "string" || !dir) return null;
+  const root = path.resolve(process.env.RIDEALONG_SESSIONS_DIR || "/tmp/ridealong/sessions");
+  const resolved = path.resolve(dir);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) return null;
+  return resolved;
+};
+
+const cleanupDesktopResources = async (sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId) return;
+  let record = null;
+  try { record = ledgerStore.read(sessionId); } catch { record = null; }
+  const numericIds = (list) => (Array.isArray(list) ? list : [])
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 1);
+  const bus = record?.sessionBus && typeof record.sessionBus === "object" ? record.sessionBus : null;
+  const busPid = Number(bus?.pid);
+  const busPgid = Number(bus?.pgid) || busPid;
+  const pids = new Set([
+    ...numericIds(record?.pids),
+    ...(Number.isInteger(busPid) && busPid > 1 ? [busPid] : []),
+  ]);
+  const pgids = new Set([
+    ...numericIds(record?.pgids),
+    ...(Number.isInteger(busPgid) && busPgid > 1 ? [busPgid] : []),
+  ]);
+  const scratchRoot = path.resolve(process.env.RIDEALONG_SESSIONS_DIR || "/tmp/ridealong/sessions");
+  const computedDir = path.join(scratchRoot, sessionId);
+  const scratchDirs = new Set([
+    ...(Array.isArray(record?.scratchDirs) ? record.scratchDirs : [])
+      .map(safeSessionScratchDir)
+      .filter(Boolean),
+  ]);
+  if (computedDir !== scratchRoot && computedDir.startsWith(`${scratchRoot}${path.sep}`)) {
+    scratchDirs.add(computedDir);
+  }
+  const sockets = new Set([
+    isSafeSessionBusSocket(bus?.socket, { sessionDir: computedDir }),
+    isSafeSessionBusSocket(sessionBusSocketPath(sessionId, { sessionDir: computedDir }), { sessionDir: computedDir }),
+  ].filter(Boolean));
+  const marked = findPidsByEnvMarker("RIDEALONG_SESSION_ID", sessionId);
+  try {
+    await killPids([...new Set([...marked, ...pids])], { termMs: 600, pollMs: 25 });
+  } catch { /* best effort */ }
+  await Promise.all([...pgids].map(async (pgid) => {
+    try { await killProcessGroup(pgid, { termMs: 600 }); } catch { /* best effort */ }
+  }));
+  const late = findPidsByEnvMarker("RIDEALONG_SESSION_ID", sessionId);
+  if (late.length) {
+    try { await killPids(late, { termMs: 250, pollMs: 20 }); } catch { /* best effort */ }
+  }
+  for (const socket of sockets) {
+    try { fs.rmSync(socket, { force: true }); } catch { /* ignore */ }
+  }
+  for (const dir of scratchDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+};
+
 const runSessionTeardown = async (session, { closeItsTab }) => {
   let verified = true;
   try {
+    await cleanupDesktopResources(session.id);
     if (closeItsTab) {
       const deadline = Date.now() + CLOSE_DEADLINE_MS;
       const closed = new Set();
@@ -571,6 +647,7 @@ const view = () => {
     turnHere: state.turns[0]?.session === followed,
     activity: state.activity, locked: locked(), paused: !canAct() || pauseActive(),
     hostMode: HOST_MODE,
+    presence: PRESENCE,
     humanActive: state.humanActive,
     humanReason: state.humanReason,
     panicActive: state.panicActive,
@@ -768,6 +845,7 @@ const api = {
       cleanupIncidents,
       blockedInputCount,
       hostMode: HOST_MODE,
+      presence: PRESENCE,
       humanActive: state.humanActive,
       humanReason: state.humanReason,
       panicActive: state.panicActive,

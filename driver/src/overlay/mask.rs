@@ -9,7 +9,10 @@
 //! BGRX for 24-bit Xvfb fallback).
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+use fontdue::{Font, FontSettings};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -245,6 +248,335 @@ impl Default for ControlBarState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Presence (minimal host / full container agent presence)
+// ---------------------------------------------------------------------------
+
+/// `RIDEALONG_PRESENCE` mode. Host takeover defaults to `minimal`; container
+/// mode defaults to `full`. `off` disables action-driven presence entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PresenceMode {
+    Minimal,
+    #[default]
+    Full,
+    Off,
+}
+
+impl PresenceMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "full" => Some(Self::Full),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn from_value(value: Option<&str>, host_mode: bool) -> Self {
+        value
+            .and_then(Self::parse)
+            .unwrap_or_else(|| Self::default_for(host_mode))
+    }
+
+    pub fn default_for(host_mode: bool) -> Self {
+        if host_mode {
+            Self::Minimal
+        } else {
+            Self::Full
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+}
+
+pub const PRESENCE_STATUS_MS: u64 = 1_500;
+pub const PRESENCE_IDLE_MS: u64 = 2_000;
+pub const PRESENCE_FADE_MS: u64 = 300;
+pub const PRESENCE_RIPPLE_MS: u64 = 250;
+pub const PRESENCE_GLOW_PX: u32 = 3;
+pub const PRESENCE_PILL_HEIGHT: u32 = 28;
+pub const PRESENCE_PILL_TOP: i32 = 12;
+pub const PRESENCE_PILL_MARGIN: i32 = 12;
+pub const PRESENCE_HINT: &str = "Esc Esc stops";
+pub const PRESENCE_ACCENT: Rgba = Rgba::new(0x0a, 0x84, 0xff, 255);
+pub const MAX_PRESENCE_LABEL_CHARS: usize = 64;
+pub const MAX_PRESENCE_AGENT_CHARS: usize = 32;
+const PRESENCE_TEXT_PX: f32 = 13.0;
+const PRESENCE_HINT_PX: f32 = 12.0;
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Collapse whitespace/control characters and truncate a human label. Labels
+/// are action descriptions only: callers must never pass typed text.
+pub fn sanitize_presence_text(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&normalized, max_chars)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresenceAction {
+    pub agent: String,
+    pub label: String,
+    pub point: Option<(i32, i32)>,
+    pub ripple: bool,
+}
+
+impl PresenceAction {
+    pub fn new(
+        agent: &str,
+        label: &str,
+        point: Option<(i32, i32)>,
+        ripple: bool,
+    ) -> Self {
+        let agent = sanitize_presence_text(agent, MAX_PRESENCE_AGENT_CHARS);
+        let agent = if agent.is_empty() {
+            "Agent".to_string()
+        } else {
+            agent
+        };
+        let label = sanitize_presence_text(label, MAX_PRESENCE_LABEL_CHARS);
+        let label = if label.is_empty() {
+            "Working".to_string()
+        } else {
+            label
+        };
+        Self {
+            agent,
+            label,
+            point,
+            ripple: ripple && point.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActivePresence {
+    agent: String,
+    label: String,
+    last_action: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PresenceRippleState {
+    x: i32,
+    y: i32,
+    started: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresenceRippleFrame {
+    pub x: i32,
+    pub y: i32,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresenceScene {
+    pub visible: bool,
+    pub agent: String,
+    pub label: String,
+    pub opacity: f32,
+    pub ripple: Option<PresenceRippleFrame>,
+}
+
+impl Default for PresenceScene {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PresenceScene {
+    pub fn empty() -> Self {
+        Self {
+            visible: false,
+            agent: String::new(),
+            label: String::new(),
+            opacity: 0.0,
+            ripple: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.visible && self.ripple.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PresenceState {
+    active: Option<ActivePresence>,
+    ripple: Option<PresenceRippleState>,
+}
+
+impl PresenceState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&mut self, action: PresenceAction, now: Instant) {
+        self.active = Some(ActivePresence {
+            agent: action.agent,
+            label: action.label,
+            last_action: now,
+        });
+        if action.ripple {
+            if let Some((x, y)) = action.point {
+                self.ripple = Some(PresenceRippleState {
+                    x,
+                    y,
+                    started: now,
+                });
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.ripple = None;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn active_label(&self) -> Option<&str> {
+        self.active.as_ref().map(|active| active.label.as_str())
+    }
+
+    pub fn active_agent(&self) -> Option<&str> {
+        self.active.as_ref().map(|active| active.agent.as_str())
+    }
+
+    pub fn active_point(&self) -> Option<(i32, i32)> {
+        self.ripple.as_ref().map(|ripple| (ripple.x, ripple.y))
+    }
+
+    /// Drop expired ripple and idle state. Expiry timing is checked against
+    /// the caller-supplied clock so tests are deterministic.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(active) = &self.active {
+            let elapsed = now
+                .checked_duration_since(active.last_action)
+                .unwrap_or(Duration::ZERO);
+            if elapsed >= Duration::from_millis(PRESENCE_IDLE_MS) {
+                self.active = None;
+                self.ripple = None;
+                return;
+            }
+        } else {
+            self.ripple = None;
+        }
+        if let Some(ripple) = &self.ripple {
+            let elapsed = now
+                .checked_duration_since(ripple.started)
+                .unwrap_or(Duration::ZERO);
+            if elapsed >= Duration::from_millis(PRESENCE_RIPPLE_MS) {
+                self.ripple = None;
+            }
+        }
+    }
+
+    pub fn scene(&self, now: Instant) -> PresenceScene {
+        let Some(active) = &self.active else {
+            return PresenceScene::empty();
+        };
+        let age_ms = now
+            .checked_duration_since(active.last_action)
+            .unwrap_or(Duration::ZERO)
+            .as_millis() as u64;
+        if age_ms >= PRESENCE_STATUS_MS {
+            return PresenceScene::empty();
+        }
+        let opacity = if age_ms >= PRESENCE_STATUS_MS - PRESENCE_FADE_MS {
+            let fade_elapsed = age_ms - (PRESENCE_STATUS_MS - PRESENCE_FADE_MS);
+            ((PRESENCE_FADE_MS - fade_elapsed) as f32 / PRESENCE_FADE_MS as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ripple = self.ripple.as_ref().and_then(|ripple| {
+            let ripple_age = now
+                .checked_duration_since(ripple.started)
+                .unwrap_or(Duration::ZERO)
+                .as_millis() as u64;
+            if ripple_age < PRESENCE_RIPPLE_MS {
+                Some(PresenceRippleFrame {
+                    x: ripple.x,
+                    y: ripple.y,
+                    progress: (ripple_age as f32 / PRESENCE_RIPPLE_MS as f32).clamp(0.0, 1.0),
+                })
+            } else {
+                None
+            }
+        });
+        PresenceScene {
+            visible: true,
+            agent: active.agent.clone(),
+            label: active.label.clone(),
+            opacity,
+            ripple,
+        }
+    }
+
+    /// Next instant at which `scene(now)` (or `tick(now)`) can change.
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let active = self.active.as_ref()?;
+        let last = active.last_action;
+        let visible_end = last + Duration::from_millis(PRESENCE_STATUS_MS);
+        if now >= visible_end {
+            let idle_end = last + Duration::from_millis(PRESENCE_IDLE_MS);
+            return if now < idle_end { Some(idle_end) } else { None };
+        }
+        let mut next = visible_end;
+        let fade_start = last + Duration::from_millis(PRESENCE_STATUS_MS - PRESENCE_FADE_MS);
+        if now < fade_start {
+            next = next.min(fade_start);
+        } else {
+            next = next.min(now + Duration::from_millis(60));
+        }
+        if let Some(ripple) = &self.ripple {
+            let ripple_end = ripple.started + Duration::from_millis(PRESENCE_RIPPLE_MS);
+            if now < ripple_end {
+                let frame = (now + Duration::from_millis(33)).min(ripple_end);
+                next = next.min(frame);
+            }
+        }
+        if next <= now {
+            next = now + Duration::from_millis(1);
+        }
+        Some(next)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RectBounds {
@@ -293,7 +625,7 @@ impl Rgba {
         a: 255,
     };
 
-    pub fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
@@ -1542,17 +1874,347 @@ impl Canvas {
         let lines = vec![caption];
         self.draw_pill_card(bounds, &lines, border);
     }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
+        if radius <= 0.0 {
+            return;
+        }
+        let min_x = (cx - radius - 1.0).floor() as i32;
+        let max_x = (cx + radius + 1.0).ceil() as i32;
+        let min_y = (cy - radius - 1.0).floor() as i32;
+        let max_y = (cy + radius + 1.0).ceil() as i32;
+        for py in min_y.max(0)..=max_y.min(self.height as i32 - 1) {
+            for px in min_x.max(0)..=max_x.min(self.width as i32 - 1) {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend(px, py, color, coverage);
+                }
+            }
+        }
+    }
+
+    fn draw_font_text(
+        &mut self,
+        x: f32,
+        baseline_y: f32,
+        text: &str,
+        px: f32,
+        color: Rgba,
+        opacity: f32,
+    ) -> f32 {
+        let font = presence_font();
+        let mut pen_x = x;
+        let baseline = baseline_y.round() as i32;
+        for character in text.chars() {
+            let (metrics, bitmap) = font.rasterize(character, px);
+            if metrics.width > 0 && metrics.height > 0 {
+                let glyph_x = pen_x.round() as i32 + metrics.xmin;
+                let glyph_y = baseline - (metrics.ymin + metrics.height as i32);
+                for row in 0..metrics.height {
+                    for column in 0..metrics.width {
+                        let coverage = bitmap[row * metrics.width + column];
+                        if coverage == 0 {
+                            continue;
+                        }
+                        let coverage =
+                            (coverage as f32 / 255.0) * opacity.clamp(0.0, 1.0);
+                        if coverage <= 0.0 {
+                            continue;
+                        }
+                        self.blend(
+                            glyph_x + column as i32,
+                            glyph_y + row as i32,
+                            color,
+                            coverage,
+                        );
+                    }
+                }
+            }
+            pen_x += metrics.advance_width;
+        }
+        pen_x - x
+    }
+
+    fn draw_presence_glow(
+        &mut self,
+        width: u32,
+        height: u32,
+        opacity: f32,
+        composited: bool,
+    ) {
+        if width < 2 || height < 2 {
+            return;
+        }
+        if composited {
+            let alphas = [210u8, 120, 55];
+            let glow = PRESENCE_GLOW_PX.min(width / 2).min(height / 2).max(1);
+            for depth in 0..glow {
+                let base = alphas.get(depth as usize).copied().unwrap_or(30);
+                let alpha = (base as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let color = PRESENCE_ACCENT.with_alpha(alpha);
+                let d = depth as i32;
+                let inner_w = width.saturating_sub(depth * 2);
+                let inner_h = height.saturating_sub(depth * 2);
+                if inner_w == 0 || inner_h == 0 {
+                    break;
+                }
+                self.fill_rect(d, d, inner_w, 1, color);
+                self.fill_rect(d, height as i32 - d - 1, inner_w, 1, color);
+                if inner_h > 2 {
+                    self.fill_rect(d, d + 1, 1, inner_h - 2, color);
+                    self.fill_rect(width as i32 - d - 1, d + 1, 1, inner_h - 2, color);
+                }
+            }
+        } else {
+            let stroke = PRESENCE_GLOW_PX.min(width).min(height).max(1);
+            self.stroke_rect(0, 0, width, height, stroke, PRESENCE_ACCENT);
+        }
+    }
+
+    fn draw_presence_ripple(
+        &mut self,
+        ripple: &PresenceRippleFrame,
+        opacity: f32,
+        composited: bool,
+    ) {
+        let t = ripple.progress.clamp(0.0, 1.0);
+        let radius = (10.0 + 22.0 * t).round() as i32;
+        let stroke = 2;
+        let alpha = if composited {
+            (((1.0 - t).powf(1.2) * 230.0 * opacity.clamp(0.0, 1.0)).round() as u8).max(1)
+        } else {
+            255
+        };
+        let color = PRESENCE_ACCENT.with_alpha(alpha);
+        self.draw_circle(ripple.x, ripple.y, radius, stroke, color);
+    }
+
+    fn draw_presence_pill(
+        &mut self,
+        width: u32,
+        scene: &PresenceScene,
+        opacity: f32,
+        composited: bool,
+        pill_top: i32,
+    ) {
+        let Some(layout) = presence_pill_layout(width, scene, pill_top) else {
+            return;
+        };
+        let fade = if composited { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        let scale = |alpha: u8| -> u8 { (alpha as f32 * fade).round() as u8 };
+        let (border, background, text_color, hint_color, accent) = if composited {
+            (
+                Rgba::new(255, 255, 255, scale(38)),
+                Rgba::new(16, 18, 24, scale(210)),
+                Rgba::new(245, 247, 250, scale(240)),
+                Rgba::new(245, 247, 250, scale(150)),
+                PRESENCE_ACCENT.with_alpha(scale(255)),
+            )
+        } else {
+            (
+                Rgba::new(62, 66, 76, 255),
+                Rgba::new(16, 18, 24, 255),
+                Rgba::new(245, 247, 250, 255),
+                Rgba::new(178, 183, 194, 255),
+                PRESENCE_ACCENT,
+            )
+        };
+        let radius = layout.bounds.height as f32 / 2.0;
+        self.fill_rounded_rect(
+            layout.bounds.x,
+            layout.bounds.y,
+            layout.bounds.width,
+            layout.bounds.height,
+            radius,
+            border,
+        );
+        let inset_w = layout.bounds.width.saturating_sub(2);
+        let inset_h = layout.bounds.height.saturating_sub(2);
+        if inset_w > 0 && inset_h > 0 {
+            self.fill_rounded_rect(
+                layout.bounds.x + 1,
+                layout.bounds.y + 1,
+                inset_w,
+                inset_h,
+                (radius - 1.0).max(0.0),
+                background,
+            );
+        }
+        let baseline = presence_baseline(layout.bounds, PRESENCE_TEXT_PX);
+        let hint_baseline = presence_baseline(layout.bounds, PRESENCE_HINT_PX);
+        self.fill_circle(
+            layout.bounds.x as f32 + 15.0,
+            layout.bounds.y as f32 + layout.bounds.height as f32 / 2.0,
+            3.0,
+            accent,
+        );
+        self.draw_font_text(
+            layout.bounds.x as f32 + 25.0,
+            baseline,
+            &layout.title,
+            PRESENCE_TEXT_PX,
+            text_color,
+            1.0,
+        );
+        if let Some(hint) = layout.hint.as_ref() {
+            let hint_w = presence_text_width(hint, PRESENCE_HINT_PX);
+            let hint_x = layout.bounds.x as f32
+                + layout.bounds.width as f32
+                - 12.0
+                - hint_w;
+            self.draw_font_text(
+                hint_x,
+                hint_baseline,
+                hint,
+                PRESENCE_HINT_PX,
+                hint_color,
+                1.0,
+            );
+        }
+    }
 }
 
-pub fn render_scene_rgba(
+static PRESENCE_FONT: LazyLock<Font> = LazyLock::new(|| {
+    Font::from_bytes(
+        include_bytes!("fonts/Inter-Medium.ttf") as &[u8],
+        FontSettings::default(),
+    )
+    .expect("embedded Inter presence font must be valid")
+});
+
+fn presence_font() -> &'static Font {
+    &PRESENCE_FONT
+}
+
+/// Force parsing the embedded presence font ahead of the first presence show.
+pub fn warm_presence_font() {
+    let _ = presence_font();
+}
+
+fn presence_text_width(text: &str, px: f32) -> f32 {
+    let font = presence_font();
+    text.chars()
+        .map(|character| font.metrics(character, px).advance_width)
+        .sum()
+}
+
+fn fit_text_to_width(text: &str, px: f32, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if presence_text_width(text, px) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = presence_text_width(ellipsis, px);
+    let budget = (max_width - ellipsis_width).max(0.0);
+    let font = presence_font();
+    let mut out = String::new();
+    let mut used = 0.0f32;
+    for character in text.chars() {
+        let advance = font.metrics(character, px).advance_width;
+        if used + advance > budget {
+            break;
+        }
+        used += advance;
+        out.push(character);
+    }
+    out.push('…');
+    out
+}
+
+fn presence_baseline(bounds: RectBounds, px: f32) -> f32 {
+    let font = presence_font();
+    let (ascent, descent) = font
+        .horizontal_line_metrics(px)
+        .map(|metrics| (metrics.ascent, metrics.descent))
+        .unwrap_or((px * 0.8, -px * 0.2));
+    bounds.y as f32 + bounds.height as f32 / 2.0 + (ascent + descent) / 2.0
+}
+
+struct PresencePillLayout {
+    bounds: RectBounds,
+    title: String,
+    hint: Option<String>,
+}
+
+fn presence_pill_layout(width: u32, scene: &PresenceScene, pill_top: i32) -> Option<PresencePillLayout> {
+    if width < 32 {
+        return None;
+    }
+    let margin = PRESENCE_PILL_MARGIN.max(0) as u32;
+    let max_width = width.saturating_sub(margin * 2).max(48);
+    let hint = PRESENCE_HINT;
+    let hint_width = presence_text_width(hint, PRESENCE_HINT_PX);
+    let dot_area = 25.0f32;
+    let right_pad = 12.0f32;
+    let gap = 12.0f32;
+    let keep_hint = max_width as f32 >= dot_area + right_pad + gap + hint_width + 48.0;
+    let title_budget = if keep_hint {
+        max_width as f32 - dot_area - right_pad - gap - hint_width
+    } else {
+        max_width as f32 - dot_area - right_pad
+    };
+    let raw_title = format!("{} · {}", scene.agent, scene.label);
+    let title = fit_text_to_width(&raw_title, PRESENCE_TEXT_PX, title_budget.max(8.0));
+    let title_width = presence_text_width(&title, PRESENCE_TEXT_PX);
+    let content_width = dot_area
+        + title_width
+        + right_pad
+        + if keep_hint { gap + hint_width } else { 0.0 };
+    let pill_width = (content_width.ceil() as u32)
+        .clamp(48, max_width)
+        .min(width);
+    let x = ((width.saturating_sub(pill_width)) / 2) as i32;
+    let top = pill_top.max(0);
+    Some(PresencePillLayout {
+        bounds: RectBounds {
+            x,
+            y: top,
+            width: pill_width,
+            height: PRESENCE_PILL_HEIGHT,
+        },
+        title,
+        hint: keep_hint.then(|| hint.to_string()),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SceneRenderOptions<'a> {
+    pub presence: Option<&'a PresenceScene>,
+    pub composited: bool,
+    pub pill_top: i32,
+}
+
+impl Default for SceneRenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            presence: None,
+            composited: true,
+            pill_top: PRESENCE_PILL_TOP,
+        }
+    }
+}
+
+pub fn render_scene_rgba_with_options(
     width: u32,
     height: u32,
     annotations: &[Annotation],
     cursor: Option<&OverlayCursor>,
     status: Option<&OverlayStatus>,
     bar: Option<&ControlBarState>,
+    options: &SceneRenderOptions<'_>,
 ) -> Vec<u8> {
     let mut canvas = Canvas::new(width as usize, height as usize);
+    if let Some(presence) = options.presence.filter(|presence| presence.visible) {
+        canvas.draw_presence_glow(width, height, presence.opacity, options.composited);
+    }
     for annotation in annotations {
         canvas.draw_annotation(annotation);
     }
@@ -1565,7 +2227,61 @@ pub fn render_scene_rgba(
     if let Some(bar) = bar {
         canvas.draw_bar(width, height, bar);
     }
+    if let Some(presence) = options.presence.filter(|presence| presence.visible) {
+        if let Some(ripple) = presence.ripple.as_ref() {
+            canvas.draw_presence_ripple(ripple, presence.opacity, options.composited);
+        }
+        canvas.draw_presence_pill(
+            width,
+            presence,
+            presence.opacity,
+            options.composited,
+            options.pill_top,
+        );
+    }
     canvas.pixels
+}
+
+pub fn render_scene_rgba(
+    width: u32,
+    height: u32,
+    annotations: &[Annotation],
+    cursor: Option<&OverlayCursor>,
+    status: Option<&OverlayStatus>,
+    bar: Option<&ControlBarState>,
+) -> Vec<u8> {
+    render_scene_rgba_with_options(
+        width,
+        height,
+        annotations,
+        cursor,
+        status,
+        bar,
+        &SceneRenderOptions::default(),
+    )
+}
+
+/// Render only the minimal/full presence layer (glow, ripple and status pill).
+pub fn render_presence_rgba(
+    width: u32,
+    height: u32,
+    presence: &PresenceScene,
+    composited: bool,
+    pill_top: i32,
+) -> Vec<u8> {
+    render_scene_rgba_with_options(
+        width,
+        height,
+        &[],
+        None,
+        None,
+        None,
+        &SceneRenderOptions {
+            presence: Some(presence),
+            composited,
+            pill_top,
+        },
+    )
 }
 
 /// Render annotations, agent cursor and status caption into a straight RGBA
@@ -1578,6 +2294,69 @@ pub fn render_overlay_rgba(
     status: Option<&OverlayStatus>,
 ) -> Vec<u8> {
     render_scene_rgba(width, height, annotations, cursor, status, None)
+}
+
+/// Exact rectangles covering the pixels whose alpha is non-zero. Adjacent
+/// identical horizontal runs on consecutive rows are merged vertically, so a
+/// hollow ring yields a thin ring of rectangles with an empty interior.
+pub fn opaque_bounding_rects(width: u32, height: u32, rgba: &[u8]) -> Vec<RectBounds> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    if rgba.len() < width_usize * height_usize * 4 {
+        return Vec::new();
+    }
+    let mut rects: Vec<RectBounds> = Vec::new();
+    let mut active: Vec<(u16, u16, usize)> = Vec::new();
+    let mut runs: Vec<(u16, u16)> = Vec::new();
+    let mut next_active: Vec<(u16, u16, usize)> = Vec::new();
+    for y in 0..height_usize {
+        let row_start = y * width_usize * 4;
+        runs.clear();
+        let mut x = 0usize;
+        while x < width_usize {
+            if rgba[row_start + x * 4 + 3] == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width_usize && rgba[row_start + x * 4 + 3] != 0 {
+                x += 1;
+            }
+            let run_width = (x - start).min(u16::MAX as usize) as u16;
+            runs.push((start.min(u16::MAX as usize) as u16, run_width));
+        }
+        next_active.clear();
+        for &(run_x, run_width) in &runs {
+            let mut merged = None;
+            for &(active_x, active_width, index) in &active {
+                if active_x == run_x && active_width == run_width {
+                    let rect = &mut rects[index];
+                    if rect.y as i64 + rect.height as i64 == y as i64 {
+                        rect.height = rect.height.saturating_add(1);
+                        next_active.push((run_x, run_width, index));
+                        merged = Some(());
+                    }
+                    break;
+                }
+            }
+            if merged.is_some() {
+                continue;
+            }
+            let index = rects.len();
+            rects.push(RectBounds {
+                x: run_x as i32,
+                y: y.min(i32::MAX as usize) as i32,
+                width: run_width as u32,
+                height: 1,
+            });
+            next_active.push((run_x, run_width, index));
+        }
+        std::mem::swap(&mut active, &mut next_active);
+    }
+    rects
 }
 
 // Compact 5x7 bitmap font (A-Z, 0-9 and common punctuation).

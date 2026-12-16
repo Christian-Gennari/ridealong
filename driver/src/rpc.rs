@@ -5,6 +5,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,10 @@ use crate::audio;
 use crate::capture::{FrameDeltaResult, FrameStreamState};
 use crate::evdev;
 use crate::input::actions::{execute_batch, parse_batch_actions, BatchAction, BatchContext};
-use crate::overlay::mask::{normalize_color, OverlayCursor, DEFAULT_COLOR};
+use crate::overlay::mask::{
+    normalize_color, OverlayCursor, PresenceAction, PresenceMode, PresenceScene, PresenceState,
+    DEFAULT_COLOR,
+};
 use crate::overlay::wayland::wayland_layer_shell_supported;
 use crate::overlay::{parse_annotation_value, OverlayManager};
 use crate::panic::{HumanReleaseCallback, PanicController};
@@ -149,7 +153,117 @@ struct Shared {
     frame_stream: Mutex<FrameStreamState>,
     panic: Arc<PanicController>,
     input_monitor: Mutex<Value>,
+    presence_mode: PresenceMode,
+    presence_tx: Option<Sender<PresenceCommand>>,
     shutting_down: AtomicBool,
+}
+
+enum PresenceCommand {
+    Apply {
+        session_id: Option<String>,
+        action: PresenceAction,
+    },
+    Clear,
+    ClearSession(String),
+    Quit,
+}
+
+impl Shared {
+    fn enqueue_presence(&self, command: PresenceCommand) -> bool {
+        if self.presence_mode == PresenceMode::Off {
+            return false;
+        }
+        match self.presence_tx.as_ref() {
+            Some(sender) => sender.send(command).is_ok(),
+            None => false,
+        }
+    }
+}
+
+fn spawn_presence_worker(shared: Arc<Shared>, receiver: Receiver<PresenceCommand>) {
+    crate::overlay::mask::warm_presence_font();
+    thread::spawn(move || {
+        let mut state = PresenceState::new();
+        let mut active_session: Option<String> = None;
+        let mut last_scene = PresenceScene::empty();
+        loop {
+            let now = Instant::now();
+            state.tick(now);
+            let scene = state.scene(now);
+            let mut retry_scene = false;
+            if scene != last_scene {
+                let applied = {
+                    let mut overlay = lock_overlay(&shared);
+                    overlay.set_presence_scene(scene.clone())
+                };
+                if applied.is_ok() {
+                    last_scene = scene;
+                } else {
+                    // Keep last_scene unchanged and retry soon, so a transient
+                    // overlay creation/draw failure does not swallow the show.
+                    retry_scene = true;
+                }
+            }
+            let deadline = if retry_scene {
+                Some(Instant::now() + Duration::from_millis(50))
+            } else {
+                state.next_deadline(Instant::now())
+            };
+            let first = match deadline {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        continue;
+                    }
+                    match receiver.recv_timeout(wait) {
+                        Ok(command) => Some(command),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match receiver.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => break,
+                },
+            };
+            let Some(first) = first else {
+                continue;
+            };
+            let mut commands = vec![first];
+            while let Ok(command) = receiver.try_recv() {
+                commands.push(command);
+            }
+            let applied_at = Instant::now();
+            let mut quit = false;
+            for command in commands {
+                match command {
+                    PresenceCommand::Apply { session_id, action } => {
+                        active_session = session_id;
+                        state.trigger(action, applied_at);
+                    }
+                    PresenceCommand::Clear => {
+                        active_session = None;
+                        state.clear();
+                    }
+                    PresenceCommand::ClearSession(session_id) => {
+                        if active_session.as_deref() == Some(session_id.as_str()) {
+                            active_session = None;
+                            state.clear();
+                        }
+                    }
+                    PresenceCommand::Quit => {
+                        quit = true;
+                    }
+                }
+            }
+            if quit {
+                let mut overlay = lock_overlay(&shared);
+                let _ = overlay.clear_presence_scene();
+                overlay.destroy_all();
+                break;
+            }
+        }
+    });
 }
 
 fn lock_sessions(shared: &Shared) -> MutexGuard<'_, SessionManager> {
@@ -233,6 +347,7 @@ impl Shared {
             let _ = perform_releases(&mut x11, &releases);
         }
         let mut overlay = lock_overlay(self);
+        overlay.service_events();
         let _ = overlay.prune_expired(now);
     }
 
@@ -366,6 +481,16 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
             error
         }
     })?;
+    let presence_mode = PresenceMode::from_value(
+        std::env::var("RIDEALONG_PRESENCE").ok().as_deref(),
+        options.host_mode,
+    );
+    let (presence_tx, presence_rx) = if presence_mode == PresenceMode::Off {
+        (None, None)
+    } else {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
+    };
     let shared = Arc::new(Shared {
         display: options.display.clone(),
         backend: backend.clone(),
@@ -382,8 +507,13 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
             "deviceCount": 0,
             "error": null
         })),
+        presence_mode,
+        presence_tx,
         shutting_down: AtomicBool::new(false),
     });
+    if let Some(receiver) = presence_rx {
+        spawn_presence_worker(Arc::clone(&shared), receiver);
+    }
 
     let release_callback: HumanReleaseCallback = {
         let shared = Arc::clone(&shared);
@@ -520,6 +650,7 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
     shared.shutting_down.store(true, Ordering::SeqCst);
     drop(evdev_handle);
     drop(raw_input_handle);
+    shared.enqueue_presence(PresenceCommand::Quit);
     {
         let mut overlay = lock_overlay(&shared);
         overlay.destroy_all();
@@ -729,6 +860,7 @@ fn dispatch_method(shared: &Shared, method: &str, params: &Map<String, Value>) -
         "overlay_clear" => method_overlay_clear(shared, params),
         "overlay_cursor" => method_overlay_cursor(shared, params),
         "overlay_status" => method_overlay_status(shared, params),
+        "overlay_presence" => method_overlay_presence(shared, params),
         "overlay_bar" => method_overlay_bar(shared, params),
         "frame_delta" => method_frame_delta(shared, params),
         "wait_for_change" => method_wait_for_change(shared, params),
@@ -1132,6 +1264,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "xtest": xtest,
         "xshm": xshm,
         "overlay": overlay_available,
+        "presence": shared.presence_mode.as_str(),
         "frameDelta": true,
         "actionsBatch": true,
         "audio": audio_status.available,
@@ -1592,7 +1725,7 @@ fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, D
             thread::sleep(Duration::from_millis(40));
         }
     }
-    Ok(json!({"ok": true}))
+    Ok(json!({"ok": true, "x": point.0, "y": point.1}))
 }
 
 fn method_move(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
@@ -2239,6 +2372,7 @@ fn method_lease_set(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
 }
 
 fn method_lease_revoke(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    shared.enqueue_presence(PresenceCommand::Clear);
     let reason = opt_string(params, "reason")?;
     let releases = {
         let mut sessions = lock_sessions(shared);
@@ -2274,6 +2408,7 @@ fn opt_u64(params: &Map<String, Value>, name: &str) -> Result<Option<u64>, Drive
 }
 
 fn method_panic(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    shared.enqueue_presence(PresenceCommand::Clear);
     let reason = opt_string(params, "reason")?
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "manual panic".to_string());
@@ -2373,6 +2508,14 @@ fn method_overlay_clear(
     params: &Map<String, Value>,
 ) -> Result<Value, DriverError> {
     let session_id = opt_string(params, "sessionId")?.filter(|value| !value.is_empty());
+    match session_id.as_deref() {
+        Some(id) => {
+            shared.enqueue_presence(PresenceCommand::ClearSession(id.to_string()));
+        }
+        None => {
+            shared.enqueue_presence(PresenceCommand::Clear);
+        }
+    }
     let (generation, active, window_id) = {
         let mut overlay = lock_overlay(shared);
         overlay.clear(session_id.as_deref())?;
@@ -2475,6 +2618,47 @@ fn method_overlay_status(
     }))
 }
 
+fn method_overlay_presence(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let raw_action = match opt_string(params, "action")?.or(opt_string(params, "label")?) {
+        Some(value) => value,
+        None => {
+            return Err(invalid_args(
+                "missing required string parameter 'action'",
+            ))
+        }
+    };
+    let agent = opt_string(params, "agent")?
+        .or(opt_string(params, "sessionLabel")?)
+        .unwrap_or_else(|| "Agent".to_string());
+    let session_id = opt_string(params, "sessionId")?.filter(|value| !value.is_empty());
+    let x = opt_i32(params, "x")?;
+    let y = opt_i32(params, "y")?;
+    if x.is_some() != y.is_some() {
+        return Err(invalid_args(
+            "parameters 'x' and 'y' must be provided together",
+        ));
+    }
+    let default_ripple = x.is_some() && y.is_some();
+    let ripple = opt_bool(params, "ripple", default_ripple)?;
+    let point = match (x, y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
+    let action = PresenceAction::new(&agent, &raw_action, point, ripple);
+    let active = shared.enqueue_presence(PresenceCommand::Apply {
+        session_id,
+        action,
+    });
+    Ok(json!({
+        "ok": true,
+        "presence": shared.presence_mode.as_str(),
+        "active": active
+    }))
+}
+
 fn method_overlay_bar(
     shared: &Shared,
     params: &Map<String, Value>,
@@ -2514,6 +2698,7 @@ fn method_overlay_bar(
 
 fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
+    shared.enqueue_presence(PresenceCommand::ClearSession(session_id.clone()));
     let pids = opt_i32_array(params, "pids")?.unwrap_or_default();
     let pgids = opt_i32_array(params, "pgids")?.unwrap_or_default();
     let window_ids = opt_window_id_array(params, "windowIds")?.unwrap_or_default();

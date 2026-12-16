@@ -410,6 +410,72 @@ test("ending a session waits for close retries before dropping it", async (t) =>
   assert.equal(fs.existsSync(ledgerFile), false);
 });
 
+test("a session heartbeat keeps desktop resources in the ledger", async (t) => {
+  const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-ledger-"));
+  t.after(() => fs.rmSync(ledgerDir, { recursive: true, force: true }));
+  const c = api(await start(16350, { RIDEALONG_LEDGER_DIR: ledgerDir }));
+  const id = await c.join("Claude");
+  const ledgerFile = path.join(ledgerDir, `${id}.json`);
+  const record = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+  const sessionBus = { pid: 5678, pgid: 5678, address: "unix:path=/tmp/ridealong/sessions/x/dbus.sock", socket: "/tmp/ridealong/sessions/x/dbus.sock" };
+  const clipboard = { previousText: "human", writtenText: "agent", writtenAt: 1, agentWrote: true };
+  fs.writeFileSync(ledgerFile, JSON.stringify({
+    ...record,
+    pids: [1234],
+    pgids: [1234],
+    scratchDirs: ["/tmp/ridealong/sessions/x"],
+    sessionBus,
+    clipboard,
+  }));
+  const beat = await c.call("/api/session/beat", { id, tabs: [] });
+  assert.equal(beat.status, 200);
+  const after = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+  assert.deepEqual(after.pids, [1234]);
+  assert.deepEqual(after.pgids, [1234]);
+  assert.deepEqual(after.scratchDirs, ["/tmp/ridealong/sessions/x"]);
+  assert.deepEqual(after.sessionBus, sessionBus);
+  assert.deepEqual(after.clipboard, clipboard);
+  await c.call("/api/session/end", { id });
+});
+
+test("ending a session kills its desktop processes and removes their scratch dir", async (t) => {
+  const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-ledger-"));
+  const sessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-sessions-"));
+  const c = api(await start(16351, { RIDEALONG_LEDGER_DIR: ledgerDir, RIDEALONG_SESSIONS_DIR: sessionsDir }));
+  t.after(() => {
+    fs.rmSync(ledgerDir, { recursive: true, force: true });
+    fs.rmSync(sessionsDir, { recursive: true, force: true });
+  });
+  const id = await c.join("Claude");
+  const scratchDir = path.join(sessionsDir, id);
+  fs.mkdirSync(path.join(scratchDir, "home"), { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+    env: { ...process.env, RIDEALONG_SESSION_ID: id },
+    stdio: "ignore",
+  });
+  t.after(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } });
+  const ledgerFile = path.join(ledgerDir, `${id}.json`);
+  const record = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+  fs.writeFileSync(ledgerFile, JSON.stringify({
+    ...record,
+    pids: [child.pid],
+    pgids: [child.pid],
+    scratchDirs: [scratchDir],
+  }));
+  await c.call("/api/session/end", { id });
+  await new Promise((resolve) => {
+    const deadline = Date.now() + 2000;
+    const check = () => {
+      try { process.kill(child.pid, 0); if (Date.now() < deadline) return setTimeout(check, 25); } catch { return resolve(); }
+      resolve();
+    };
+    check();
+  });
+  assert.throws(() => process.kill(child.pid, 0), /ESRCH/);
+  assert.equal(fs.existsSync(scratchDir), false);
+  assert.equal(fs.existsSync(ledgerFile), false);
+});
+
 test("ending a session closes popups found by its opener chain before dropping it", async (t) => {
   const main = "1".repeat(32);
   const second = "2".repeat(32);
@@ -800,4 +866,25 @@ test("resuming after Stop clears the desktop driver's panic lock before unlockin
   assert.ok(clearAt !== -1, `expected clear_human_active, got ${methods.join(",")}`);
   assert.ok(unlockAt > clearAt, "lease unlock must follow the panic clear");
   await viewer.call("/api/session/end", { id });
+});
+
+test("presence defaults to full in container, minimal in host, and honors RIDEALONG_PRESENCE", async (t) => {
+  const full = api(await start(16341));
+  assert.equal((await full.call("/api/health")).presence, "full");
+  const minimal = api(await start(16342, { RIDEALONG_PRESENCE: "minimal" }));
+  assert.equal((await minimal.call("/api/health")).presence, "minimal");
+  const host = api(await start(16343, { HOST_MODE: "1" }));
+  assert.equal((await host.call("/api/health")).presence, "minimal");
+});
+
+test("the viewer ships the portrait fit toggle and pure fit helpers", async () => {
+  const html = await raw(base, "/");
+  assert.equal(html.status, 200);
+  assert.match(html.text, /id="fit-toggle"/);
+  assert.match(html.text, /aria-label="Switch to fill-height view"/);
+  const css = await raw(base, "/style.css");
+  assert.match(css.text, /body\[data-screen-fit="height"\] #screen > div/);
+  const helper = await raw(base, "/screen-fit.js");
+  assert.equal(helper.status, 200);
+  assert.match(helper.text, /export function nextScreenFit/);
 });

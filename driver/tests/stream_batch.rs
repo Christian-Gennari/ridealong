@@ -817,7 +817,7 @@ fn xvfb_frame_delta_wait_for_change_and_batch_abort() {
         .is_empty());
     assert!(second
         .get("fullFrame")
-        .map_or(true, Value::is_null));
+        .is_none_or(Value::is_null));
 
     // wait_for_change should detect a live screen update after a short poll.
     let display_for_painter = xvfb.display.clone();

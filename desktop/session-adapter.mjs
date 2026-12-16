@@ -7,10 +7,20 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { DESKTOP_ERROR, DesktopError } from "../shared/desktop-protocol.mjs";
 import {
+  findPidsByEnvMarker,
+  isPidAlive,
+  killPids,
   killProcessGroup,
   readProcessAncestry,
   verifyCleanResources,
 } from "../shared/session-runtime.mjs";
+import {
+  isSafeSessionBusSocket,
+  resolveA11yBusAddress,
+  sessionBusSocketPath,
+  startSessionBus,
+  stopSessionBus,
+} from "../shared/session-bus.mjs";
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHELL_METACHARACTERS = /[;&|`$<>(){}\[\]!'"\\*?~\n\r\t]/;
@@ -41,6 +51,7 @@ const emptyRecord = (sessionId) => ({
   scratchDirs: [],
   clipboard: null,
   portals: [],
+  sessionBus: null,
   turns: [],
   closeAttempts: 0,
   incidents: [],
@@ -95,6 +106,7 @@ export function createDesktopSessionAdapter({
   display = process.env.DISPLAY || ":99",
   dbusAddress = process.env.DBUS_SESSION_BUS_ADDRESS,
   allowlist,
+  isolateSessionBus = true,
 } = {}) {
   if (!ledger || typeof ledger.read !== "function" || typeof ledger.write !== "function") {
     throw new TypeError("createDesktopSessionAdapter requires a ledger store");
@@ -156,6 +168,71 @@ export function createDesktopSessionAdapter({
     return { sessionId, sessionDir, home, homeDir: home };
   };
 
+  let a11yBusAddress = null;
+  const getA11yBusAddress = () => {
+    if (a11yBusAddress) return a11yBusAddress;
+    a11yBusAddress = resolveA11yBusAddress({ sharedBusAddress: dbusAddress, env: process.env });
+    return a11yBusAddress;
+  };
+
+  const discardSessionBus = async (sessionId, bus) => {
+    if (!bus) return;
+    try { await stopSessionBus(bus, { termMs: 400 }); } catch { /* best effort */ }
+    try {
+      updateSession(sessionId, (rec) => {
+        if (rec.sessionBus && Number(rec.sessionBus.pid) === Number(bus.pid)) rec.sessionBus = null;
+        return rec;
+      });
+    } catch { /* ignore */ }
+    if (Number.isInteger(Number(bus.pgid)) && Number(bus.pgid) > 1) {
+      await sendInitCommand(initSock, { op: "unregister", session: sessionId, pgid: Number(bus.pgid) }, 300);
+    }
+  };
+
+  const ensureSessionBus = async (sessionId, { sessionDir, home } = {}) => {
+    const existing = ledger.read(sessionId)?.sessionBus;
+    const existingPid = Number(existing?.pid);
+    const existingSocket = typeof existing?.socket === "string" ? existing.socket : "";
+    if (Number.isInteger(existingPid) && existingPid > 0
+      && isPidAlive(existingPid) && existingSocket && fs.existsSync(existingSocket)) {
+      return { pid: existingPid, pgid: Number(existing.pgid) || existingPid, address: existing.address, socket: existingSocket, reused: true };
+    }
+    if (existing && Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
+      await stopSessionBus(existing, { termMs: 300 });
+    }
+    if (!isolateSessionBus) return null;
+    const socket = sessionBusSocketPath(sessionId, { sessionDir });
+    const a11y = getA11yBusAddress();
+    const bus = await startSessionBus({
+      sessionId,
+      socketPath: socket,
+      env: {
+        ...process.env,
+        ...(display ? { DISPLAY: display } : {}),
+        ...(home ? { HOME: home } : {}),
+        GTK_MODULES: "gail:atk-bridge",
+        NO_AT_BRIDGE: "0",
+        ...(a11y ? { AT_SPI_BUS_ADDRESS: a11y } : {}),
+      },
+    });
+    if (!bus) return null;
+    const info = {
+      pid: bus.pid,
+      pgid: bus.pgid,
+      address: bus.address,
+      socket: bus.socket,
+      startedAt: bus.startedAt,
+    };
+    updateSession(sessionId, (rec) => {
+      rec.sessionBus = info;
+      if (!Array.isArray(rec.scratchDirs)) rec.scratchDirs = [];
+      if (sessionDir && !rec.scratchDirs.includes(sessionDir)) rec.scratchDirs.push(sessionDir);
+      return rec;
+    });
+    await sendInitCommand(initSock, { op: "register", session: sessionId, pgid: bus.pgid }, 300);
+    return { ...info, reused: false };
+  };
+
   const validateApp = (app, args) => {
     if (typeof app !== "string" || !app.trim()) {
       throw new DesktopError(DESKTOP_ERROR.LAUNCH_DENIED, "desktop_launch requires a non-empty executable");
@@ -210,7 +287,7 @@ export function createDesktopSessionAdapter({
     return argv;
   };
 
-  const buildLaunchEnv = (sessionId, home, extraEnv) => {
+  const buildLaunchEnv = (sessionId, home, extraEnv, { busAddress, a11yAddress } = {}) => {
     const baseEnv = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value !== undefined) baseEnv[key] = value;
@@ -231,6 +308,9 @@ export function createDesktopSessionAdapter({
         baseEnv[key] = text;
       }
     }
+    delete baseEnv.DBUS_STARTER_ADDRESS;
+    delete baseEnv.DBUS_STARTER_BUS_TYPE;
+    const launchBusAddress = busAddress || dbusAddress;
     return {
       ...baseEnv,
       RIDEALONG_SESSION_ID: sessionId,
@@ -238,7 +318,8 @@ export function createDesktopSessionAdapter({
       HOME: home,
       GTK_MODULES: "gail:atk-bridge",
       NO_AT_BRIDGE: "0",
-      ...(dbusAddress ? { DBUS_SESSION_BUS_ADDRESS: dbusAddress } : {}),
+      ...(launchBusAddress ? { DBUS_SESSION_BUS_ADDRESS: launchBusAddress } : {}),
+      ...(a11yAddress ? { AT_SPI_BUS_ADDRESS: a11yAddress } : {}),
     };
   };
 
@@ -264,12 +345,19 @@ export function createDesktopSessionAdapter({
       }
     }
     const { sessionDir, home } = prepareSessionScratch(sessionId);
-    const childEnv = buildLaunchEnv(sessionId, home, env);
+    const a11yAddress = getA11yBusAddress();
+    const sessionBus = await ensureSessionBus(sessionId, { sessionDir, home });
+    const childEnv = buildLaunchEnv(sessionId, home, env, {
+      busAddress: sessionBus?.address,
+      a11yAddress,
+    });
     const grace = Number.isFinite(Number(startupGraceMs))
       ? Math.max(0, Number(startupGraceMs))
       : DEFAULT_STARTUP_GRACE_MS;
 
-    const launched = await new Promise((resolve, reject) => {
+    let launched;
+    try {
+      launched = await new Promise((resolve, reject) => {
       let child;
       try {
         child = spawn(app, argv, {
@@ -337,7 +425,11 @@ export function createDesktopSessionAdapter({
       child.once("error", onError);
       child.once("exit", onExit);
       timer = setTimeout(() => succeed(), grace);
-    });
+      });
+    } catch (err) {
+      if (sessionBus && !sessionBus.reused) await discardSessionBus(sessionId, sessionBus);
+      throw err;
+    }
 
     const { child, stderr, exitedEarly } = launched;
     const pid = child.pid;
@@ -476,10 +568,10 @@ export function createDesktopSessionAdapter({
     const record = ledger.read(sessionId) || null;
     const pids = [...new Set((Array.isArray(record?.pids) ? record.pids : [])
       .map(Number)
-      .filter((n) => Number.isInteger(n) && n > 0))];
+      .filter((n) => Number.isInteger(n) && n > 1))];
     const pgids = [...new Set((Array.isArray(record?.pgids) ? record.pgids : [])
       .map(Number)
-      .filter((n) => Number.isInteger(n) && n > 0))];
+      .filter((n) => Number.isInteger(n) && n > 1))];
     const windowIds = extractWindowIds(record?.windows);
     const clipboard = record?.clipboard && typeof record.clipboard === "object" ? record.clipboard : null;
     const agentWroteClipboard = Boolean(
@@ -491,6 +583,27 @@ export function createDesktopSessionAdapter({
     const recordedScratch = (Array.isArray(record?.scratchDirs) ? record.scratchDirs : [])
       .map(isSafeScratchDir)
       .filter(Boolean);
+    const computedSessionDir = isSafeScratchDir(path.join(sessionsRootResolved, sessionId));
+    const sessionBus = record?.sessionBus && typeof record.sessionBus === "object" ? record.sessionBus : null;
+    const busPid = Number(sessionBus?.pid);
+    const busPgid = Number(sessionBus?.pgid) || busPid;
+    const allPids = [...new Set([
+      ...pids,
+      ...(Number.isInteger(busPid) && busPid > 1 ? [busPid] : []),
+    ])];
+    const allPgids = [...new Set([
+      ...pgids,
+      ...(Number.isInteger(busPgid) && busPgid > 1 ? [busPgid] : []),
+    ])];
+    const computedBusSocket = sessionBusSocketPath(sessionId, { sessionDir: computedSessionDir || undefined });
+    const busSockets = [...new Set([
+      isSafeSessionBusSocket(sessionBus?.socket, { sessionDir: computedSessionDir }),
+      isSafeSessionBusSocket(computedBusSocket, { sessionDir: computedSessionDir }),
+    ].filter(Boolean))];
+    const scratchDirs = [...new Set([
+      ...recordedScratch,
+      ...(computedSessionDir ? [computedSessionDir] : []),
+    ])];
 
     let releasedInput = false;
     if (driver && typeof driver.releaseInput === "function") {
@@ -510,18 +623,31 @@ export function createDesktopSessionAdapter({
       }
     }
 
-    const initKill = pgids.length > 0 || pids.length > 0
-      ? sendInitCommand(initSock, { op: "kill_session", session: sessionId, term_ms: termMs }, Math.max(500, termMs + 1000))
-      : Promise.resolve(false);
-    await Promise.all(pgids.map(async (pgid) => {
+    const initKill = sendInitCommand(
+      initSock,
+      { op: "kill_session", session: sessionId, term_ms: termMs },
+      Math.max(500, termMs + 1000),
+    );
+    const killGroups = Promise.all(allPgids.map(async (pgid) => {
       try {
         await killProcessGroup(pgid, { termMs });
       } catch {
         /* verification below reports remaining groups */
       }
     }));
-    await initKill;
-    await Promise.all(pgids.map((pgid) => sendInitCommand(initSock, {
+    const killMarked = (async () => {
+      const first = findPidsByEnvMarker("RIDEALONG_SESSION_ID", sessionId);
+      await killPids([...new Set([...first, ...allPids])], { termMs, pollMs: 25 });
+      const rescanDeadline = Date.now() + Math.max(200, Math.min(1000, termMs));
+      while (Date.now() < rescanDeadline) {
+        const remaining = findPidsByEnvMarker("RIDEALONG_SESSION_ID", sessionId);
+        if (remaining.length === 0) break;
+        const outcome = await killPids(remaining, { termMs: Math.min(250, termMs), pollMs: 20 });
+        if (!outcome.alive) break;
+      }
+    })();
+    await Promise.all([initKill, killGroups, killMarked]);
+    await Promise.all(allPgids.map((pgid) => sendInitCommand(initSock, {
       op: "unregister",
       session: sessionId,
       pgid,
@@ -541,7 +667,14 @@ export function createDesktopSessionAdapter({
       }
     }
 
-    for (const dir of recordedScratch) {
+    for (const socket of busSockets) {
+      try {
+        fs.rmSync(socket, { force: true });
+      } catch {
+        /* verification below reports remaining resources */
+      }
+    }
+    for (const dir of scratchDirs) {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {
@@ -550,10 +683,10 @@ export function createDesktopSessionAdapter({
     }
 
     const verification = verifyCleanResources({
-      pids,
-      pgids,
+      pids: allPids,
+      pgids: allPgids,
       sessionId,
-      scratchDirs: recordedScratch,
+      scratchDirs,
     });
 
     return {

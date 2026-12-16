@@ -7,11 +7,18 @@ import path from "node:path";
 import { test } from "node:test";
 import { createLedgerStore } from "../ledger.mjs";
 import {
+  isSafeSessionBusSocket,
+  sessionBusSocketPath,
+  startSessionBus,
+  stopSessionBus,
+} from "../session-bus.mjs";
+import {
   SESSION_STATUS,
   sleep,
   retryWithBackoff,
   isPidAlive,
   isProcessGroupAlive,
+  killPids,
   killProcessGroup,
   findPidsByEnvMarker,
   verifyCleanResources,
@@ -231,6 +238,54 @@ test("killProcessGroup escalates to SIGKILL and removes child and grandchild", a
 
   // Missing group is a no-op.
   assert.deepEqual(await killProcessGroup(childPid, { termMs: 50, pollMs: 10 }), { alive: false, escalated: false });
+});
+
+test("session bus paths stay short and a missing dbus-daemon falls back cleanly", async (t) => {
+  const dir = tempDir(t);
+  const socket = sessionBusSocketPath("sess-short", { sessionDir: path.join(dir, "session") });
+  assert.equal(socket, path.join(dir, "session", "dbus.sock"));
+  assert.equal(isSafeSessionBusSocket(socket, { sessionDir: path.join(dir, "session") }), socket);
+  const fallback = sessionBusSocketPath("sess-long", { sessionDir: path.join(dir, "x".repeat(120)) });
+  assert.ok(Buffer.byteLength(fallback) <= 100);
+  assert.equal(isSafeSessionBusSocket(fallback), fallback);
+  assert.equal(isSafeSessionBusSocket("/etc/passwd"), null);
+
+  const missing = await startSessionBus({
+    sessionId: "sess-missing",
+    socketPath: path.join(dir, "missing.sock"),
+    daemon: path.join(dir, "no-such-dbus-daemon"),
+    waitMs: 100,
+  });
+  assert.equal(missing, null);
+  assert.equal(fs.existsSync(path.join(dir, "missing.sock")), false);
+
+  const dbusDaemon = ["/usr/bin/dbus-daemon", "/bin/dbus-daemon"].find((file) => fs.existsSync(file));
+  if (!dbusDaemon) return;
+  const bus = await startSessionBus({
+    sessionId: "sess-real",
+    socketPath: path.join(dir, "real.sock"),
+    daemon: dbusDaemon,
+  });
+  assert.ok(bus && bus.pid > 0);
+  assert.equal(bus.address, `unix:path=${path.join(dir, "real.sock")}`);
+  assert.equal(isPidAlive(bus.pid), true);
+  await stopSessionBus(bus, { termMs: 100 });
+  assert.equal(isPidAlive(bus.pid), false);
+  assert.equal(fs.existsSync(path.join(dir, "real.sock")), false);
+});
+
+test("killPids terminates a SIGTERM-ignoring process with SIGKILL", async (t) => {
+  const child = spawn(process.execPath, [
+    "-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);",
+  ], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { process.kill(child.pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.equal(await waitForLine(child.stdout), "ready");
+  assert.equal(isPidAlive(child.pid), true);
+  const result = await killPids([child.pid], { termMs: 50, pollMs: 10 });
+  assert.equal(result.escalated, true);
+  assert.equal(result.alive, false);
+  assert.equal(isPidAlive(child.pid), false);
+  assert.deepEqual(await killPids([child.pid]), { alive: false, escalated: false });
 });
 
 test("findPidsByEnvMarker finds a child by RIDEALONG_SESSION_ID", async (t) => {

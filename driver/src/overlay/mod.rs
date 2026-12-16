@@ -20,7 +20,8 @@ use crate::session::{DriverError, Rect};
 
 use self::mask::{
     normalize_color, Annotation, AnnotationKind, ControlBarState, OverlayCursor, OverlayState,
-    OverlayStatus, DEFAULT_COLOR, DEFAULT_STROKE_WIDTH, DEFAULT_TTL_MS, MAX_TTL_MS, MIN_TTL_MS,
+    OverlayStatus, PresenceScene, DEFAULT_COLOR, DEFAULT_STROKE_WIDTH, DEFAULT_TTL_MS, MAX_TTL_MS,
+    MIN_TTL_MS,
 };
 use self::x11::X11Overlay;
 
@@ -359,6 +360,7 @@ pub struct OverlayManager {
     backend: String,
     x11: Option<X11Overlay>,
     x11_error: Option<String>,
+    presence: PresenceScene,
 }
 
 impl OverlayManager {
@@ -369,6 +371,7 @@ impl OverlayManager {
             backend: backend.into(),
             x11: None,
             x11_error: None,
+            presence: PresenceScene::empty(),
         }
     }
 
@@ -381,11 +384,28 @@ impl OverlayManager {
     }
 
     pub fn active(&self) -> bool {
-        self.state.active()
+        self.state.active() || !self.presence.is_empty()
     }
 
     pub fn visible(&self) -> bool {
-        self.state.visible()
+        self.active() && !self.state.is_capture_hidden()
+    }
+
+    pub fn presence(&self) -> &PresenceScene {
+        &self.presence
+    }
+
+    /// Replace the action-driven presence layer and re-render only if it changed.
+    pub fn set_presence_scene(&mut self, scene: PresenceScene) -> Result<(), DriverError> {
+        if self.presence == scene {
+            return Ok(());
+        }
+        self.presence = scene;
+        self.sync_live_overlay()
+    }
+
+    pub fn clear_presence_scene(&mut self) -> Result<(), DriverError> {
+        self.set_presence_scene(PresenceScene::empty())
     }
 
     pub fn session_annotation_count(&self, session_id: &str) -> usize {
@@ -526,6 +546,16 @@ impl OverlayManager {
         }
     }
 
+    /// Service X events for the live overlay window (for example redraw a
+    /// cached frame after an Expose) without changing overlay state.
+    pub fn service_events(&mut self) {
+        if let Some(overlay) = self.x11.as_mut() {
+            if let Err(error) = overlay.service_expose() {
+                self.x11_error = Some(error.message().to_string());
+            }
+        }
+    }
+
     pub fn begin_capture(&mut self) -> CaptureGuard<'_> {
         self.state.begin_capture();
         if let Some(overlay) = self.x11.as_mut() {
@@ -544,7 +574,7 @@ impl OverlayManager {
         if self.state.is_capture_hidden() {
             return;
         }
-        if self.state.active() {
+        if self.active() {
             if let Some(overlay) = self.x11.as_mut() {
                 if let Err(error) = overlay.restore_after_capture() {
                     self.x11_error = Some(error.message().to_string());
@@ -562,6 +592,7 @@ impl OverlayManager {
 
     pub fn destroy_all(&mut self) {
         self.state.destroy_all();
+        self.presence = PresenceScene::empty();
         if let Some(mut overlay) = self.x11.take() {
             overlay.destroy();
         }
@@ -617,17 +648,19 @@ impl OverlayManager {
         Option<OverlayCursor>,
         Option<OverlayStatus>,
         Option<ControlBarState>,
+        PresenceScene,
     ) {
         (
             self.state.annotations_for_render(),
             self.state.cursor_for_render(),
             self.state.status_for_render().cloned(),
             self.state.bar_for_render().cloned(),
+            self.presence.clone(),
         )
     }
 
     fn sync_live_overlay(&mut self) -> Result<(), DriverError> {
-        if !self.state.active() {
+        if !self.active() {
             if let Some(mut overlay) = self.x11.take() {
                 overlay.destroy();
             }
@@ -652,13 +685,14 @@ impl OverlayManager {
                 }
             }
         }
-        let (annotations, cursor, status, bar) = self.collect_scene();
+        let (annotations, cursor, status, bar, presence) = self.collect_scene();
         if let Some(overlay) = self.x11.as_mut() {
             if let Err(error) = overlay.show_annotations(
                 &annotations,
                 cursor.as_ref(),
                 status.as_ref(),
                 bar.as_ref(),
+                Some(&presence),
             ) {
                 self.x11_error = Some(error.message().to_string());
                 return Err(error);

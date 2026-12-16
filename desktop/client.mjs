@@ -36,6 +36,7 @@ const RPC_METHOD_TO_CLIENT = Object.freeze({
   overlay_cursor: "overlayCursor",
   overlay_status: "overlayStatus",
   overlay_bar: "overlayBar",
+  overlay_presence: "overlayPresence",
   frame_delta: "frameDelta",
   wait_for_change: "waitForChange",
   actions_batch: "actionsBatch",
