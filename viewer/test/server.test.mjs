@@ -810,3 +810,15 @@ test("presence defaults to full in container, minimal in host, and honors RIDEAL
   const host = api(await start(16343, { HOST_MODE: "1" }));
   assert.equal((await host.call("/api/health")).presence, "minimal");
 });
+
+test("the viewer ships the portrait fit toggle and pure fit helpers", async () => {
+  const html = await raw(base, "/");
+  assert.equal(html.status, 200);
+  assert.match(html.text, /id="fit-toggle"/);
+  assert.match(html.text, /aria-label="Switch to fill-height view"/);
+  const css = await raw(base, "/style.css");
+  assert.match(css.text, /body\[data-screen-fit="height"\] #screen > div/);
+  const helper = await raw(base, "/screen-fit.js");
+  assert.equal(helper.status, 200);
+  assert.match(helper.text, /export function nextScreenFit/);
+});

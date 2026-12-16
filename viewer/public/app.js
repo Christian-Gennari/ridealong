@@ -2,10 +2,20 @@
 import RFB from "/vendor/novnc/core/rfb.js";
 import KeyTable from "/vendor/novnc/core/input/keysym.js";
 import keysyms from "/vendor/novnc/core/input/keysymdef.js";
+import {
+  SCREEN_FIT_HEIGHT,
+  SCREEN_FIT_WIDTH,
+  centeredPan,
+  clampPan,
+  fillHeightScale,
+  isDoubleTap,
+  nextScreenFit,
+  normalizeScreenFit,
+} from "/screen-fit.js";
 
 const $ = (id) => document.getElementById(id);
 const SETTINGS_KEY = "ridealong-settings";
-const DEFAULTS = { fit: true, dotCursor: true, quality: 6, compression: 2, panel: false, tab: "activity", filter: "all", appearance: "system", sound: true, notifications: false };
+const DEFAULTS = { fit: true, dotCursor: true, quality: 6, compression: 2, panel: false, tab: "activity", filter: "all", appearance: "system", sound: true, notifications: false, screenFit: SCREEN_FIT_WIDTH };
 const PRESETS = {
   sharp: { quality: 8, compression: 2 },
   balanced: { quality: 6, compression: 2 },
@@ -17,6 +27,7 @@ const load = () => {
   catch { return { ...DEFAULTS }; }
 };
 const settings = load();
+settings.screenFit = normalizeScreenFit(settings.screenFit);
 const save = () => {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* optional */ }
 };
@@ -25,6 +36,21 @@ let rfb = null;
 let view = null;
 let retry = 0;
 let retryTimer;
+let fillHeightActive = false;
+let fillViewportWidth = 0;
+let fillContentWidth = 0;
+let panX = 0;
+let resizeFrame = 0;
+let resizeTimer = 0;
+let touchState = null;
+let lastTap = null;
+let tapTrack = null;
+const PORTRAIT_PHONE = window.matchMedia("(max-width: 700px) and (orientation: portrait)");
+const portraitPhone = () => PORTRAIT_PHONE.matches;
+const controlModeActive = () => view?.mode === "control";
+const screenFitMode = () => (
+  portraitPhone() ? normalizeScreenFit(settings.screenFit) : SCREEN_FIT_WIDTH
+);
 
 const notice = (text) => { $("notice").textContent = text; $("notice").hidden = !text; };
 const post = (url, body) => fetch(url, {
@@ -40,13 +66,138 @@ const applyLock = () => {
   document.querySelectorAll(".control-hint").forEach((h) => { h.hidden = !locked; });
 };
 
+const screenCanvas = () => $("screen")?.querySelector("canvas") ?? null;
+
+const updateFitToggle = (mode) => {
+  const button = $("fit-toggle");
+  if (!button) return;
+  const fill = mode === SCREEN_FIT_HEIGHT;
+  const label = fill ? "Switch to fit-width view" : "Switch to fill-height view";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(fill));
+};
+
+const resetCanvasLayout = () => {
+  const canvas = screenCanvas();
+  if (!canvas) return;
+  canvas.style.margin = "auto";
+  canvas.style.flex = "";
+  canvas.style.transform = "";
+};
+
+const applyPanTransform = () => {
+  const canvas = screenCanvas();
+  if (!canvas) return;
+  if (fillHeightActive) {
+    canvas.style.margin = "0";
+    canvas.style.flex = "0 0 auto";
+    canvas.style.transform = `translateX(${Math.round(panX)}px)`;
+  } else {
+    resetCanvasLayout();
+  }
+};
+
+const applyScreenFit = () => {
+  const mode = screenFitMode();
+  document.body.dataset.screenFit = mode;
+  updateFitToggle(mode);
+  const screen = $("screen");
+  const canvas = screenCanvas();
+  const display = rfb?._display;
+  if (!screen || !canvas || !rfb) {
+    fillHeightActive = false;
+    return;
+  }
+  const rect = screen.getBoundingClientRect();
+  const contentWidth = Number(display?.width) > 0 ? Number(display.width) : Number(canvas.width);
+  const contentHeight = Number(display?.height) > 0 ? Number(display.height) : Number(canvas.height);
+  if (
+    mode === SCREEN_FIT_HEIGHT
+    && rect.width > 0
+    && rect.height > 0
+    && contentWidth > 0
+    && contentHeight > 0
+  ) {
+    const scale = fillHeightScale(rect.height, contentHeight);
+    if (scale > 0) {
+      if (rfb.scaleViewport) rfb.scaleViewport = false;
+      if (rfb.clipViewport) rfb.clipViewport = false;
+      if (display) display.scale = scale;
+      else {
+        canvas.style.width = `${contentWidth * scale}px`;
+        canvas.style.height = `${rect.height}px`;
+      }
+      const scaledWidth = contentWidth * scale;
+      const wasActive = fillHeightActive;
+      const previousWidth = fillViewportWidth;
+      fillHeightActive = true;
+      fillViewportWidth = rect.width;
+      fillContentWidth = scaledWidth;
+      if (!wasActive || previousWidth <= 0) {
+        panX = centeredPan(rect.width, scaledWidth);
+      } else if (Math.abs(previousWidth - rect.width) > 1) {
+        panX = clampPan((panX / previousWidth) * rect.width, rect.width, scaledWidth);
+      } else {
+        panX = clampPan(panX, rect.width, scaledWidth);
+      }
+      applyPanTransform();
+      return;
+    }
+  }
+  const wasActive = fillHeightActive;
+  fillHeightActive = false;
+  fillViewportWidth = rect.width;
+  fillContentWidth = 0;
+  panX = 0;
+  if (wasActive && rfb && mode !== SCREEN_FIT_HEIGHT) {
+    rfb.scaleViewport = true;
+    rfb.clipViewport = false;
+  }
+  resetCanvasLayout();
+};
+
 const applyDisplay = () => {
-  if (!rfb) return;
-  rfb.scaleViewport = settings.fit;
-  rfb.clipViewport = !settings.fit;
-  rfb.showDotCursor = settings.dotCursor;
-  rfb.qualityLevel = settings.quality;
-  rfb.compressionLevel = settings.compression;
+  const mode = screenFitMode();
+  if (rfb) {
+    if (mode === SCREEN_FIT_HEIGHT) {
+      rfb.scaleViewport = false;
+      rfb.clipViewport = false;
+    } else if (portraitPhone()) {
+      rfb.scaleViewport = true;
+      rfb.clipViewport = false;
+    } else {
+      rfb.scaleViewport = settings.fit;
+      rfb.clipViewport = !settings.fit;
+    }
+    rfb.showDotCursor = settings.dotCursor;
+    rfb.qualityLevel = settings.quality;
+    rfb.compressionLevel = settings.compression;
+  }
+  applyScreenFit();
+};
+
+const scheduleApplyDisplay = () => {
+  cancelAnimationFrame(resizeFrame);
+  resizeFrame = requestAnimationFrame(() => {
+    applyDisplay();
+    resizeFrame = requestAnimationFrame(applyScreenFit);
+  });
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(applyScreenFit, 120);
+};
+
+const toggleScreenFit = () => {
+  settings.screenFit = nextScreenFit(settings.screenFit);
+  save();
+  fillHeightActive = false;
+  fillViewportWidth = 0;
+  fillContentWidth = 0;
+  panX = 0;
+  touchState = null;
+  tapTrack = null;
+  lastTap = null;
+  applyDisplay();
 };
 
 const setConnection = (up) => {
@@ -72,6 +223,7 @@ const connect = () => {
     setConnection(true);
     applyDisplay();
     applyLock();
+    scheduleApplyDisplay();
   });
   rfb.addEventListener("disconnect", () => {
     if (current !== rfb) return;
@@ -1296,6 +1448,258 @@ showAppearance();
 showPanel(settings.panel);
 showTab(settings.tab);
 setInterval(render, 5000);
+const averageTouchX = (touches) => {
+  let sum = 0;
+  for (let index = 0; index < touches.length; index += 1) sum += touches[index].clientX;
+  return touches.length ? sum / touches.length : 0;
+};
+
+const findTouchById = (touches, id) => {
+  for (let index = 0; index < touches.length; index += 1) {
+    if (touches[index].identifier === id) return touches[index];
+  }
+  return null;
+};
+
+const dispatchSyntheticMouse = (type, x, y, buttons) => {
+  const canvas = screenCanvas();
+  if (!canvas) return;
+  try {
+    canvas.dispatchEvent(new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX: x,
+      clientY: y,
+      button: 0,
+      buttons,
+    }));
+  } catch { /* synthetic mouse events are unavailable */ }
+};
+
+const releaseSyntheticDrag = (state, x, y) => {
+  if (!state?.downSent) return;
+  dispatchSyntheticMouse(
+    "mouseup",
+    Number.isFinite(x) ? x : state.lastX,
+    Number.isFinite(y) ? y : state.lastY,
+    0,
+  );
+};
+
+const startPanGesture = (touches) => {
+  if (touchState?.kind === "single") releaseSyntheticDrag(touchState, touchState.lastX, touchState.lastY);
+  touchState = {
+    kind: "pan",
+    count: touches.length,
+    startAvg: averageTouchX(touches),
+    startPan: panX,
+  };
+};
+
+const onFitTouchStart = (event) => {
+  if (!portraitPhone()) return;
+  if (screenFitMode() !== SCREEN_FIT_HEIGHT) {
+    if (controlModeActive()) return;
+    if (event.touches.length === 1) {
+      const touch = event.touches[0];
+      tapTrack = {
+        id: touch.identifier,
+        x: touch.clientX,
+        y: touch.clientY,
+        at: performance.now(),
+      };
+    } else {
+      tapTrack = null;
+    }
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (touchState?.kind === "pan") {
+    touchState.count = event.touches.length;
+    touchState.startAvg = averageTouchX(event.touches);
+    touchState.startPan = panX;
+    return;
+  }
+  if (event.touches.length >= 2) {
+    startPanGesture(event.touches);
+    return;
+  }
+  if (!touchState && event.touches.length === 1) {
+    const touch = event.touches[0];
+    touchState = {
+      kind: "single",
+      id: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      lastY: touch.clientY,
+      moved: false,
+      downSent: false,
+      startPan: panX,
+      control: controlModeActive(),
+    };
+  }
+};
+
+const onFitTouchMove = (event) => {
+  if (!portraitPhone()) return;
+  if (screenFitMode() !== SCREEN_FIT_HEIGHT) {
+    if (!controlModeActive() && tapTrack) {
+      const touch = findTouchById(event.touches, tapTrack.id);
+      if (touch && Math.hypot(touch.clientX - tapTrack.x, touch.clientY - tapTrack.y) > 12) {
+        tapTrack = null;
+      }
+    }
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (!touchState) return;
+  if (touchState.kind === "pan") {
+    if (event.touches.length === 0) {
+      touchState = null;
+      return;
+    }
+    if (event.touches.length !== touchState.count) {
+      touchState.count = event.touches.length;
+      touchState.startAvg = averageTouchX(event.touches);
+      touchState.startPan = panX;
+    }
+    const average = averageTouchX(event.touches);
+    panX = clampPan(
+      touchState.startPan + (average - touchState.startAvg),
+      fillViewportWidth,
+      fillContentWidth,
+    );
+    applyPanTransform();
+    return;
+  }
+  if (event.touches.length >= 2) {
+    startPanGesture(event.touches);
+    return;
+  }
+  const touch = findTouchById(event.touches, touchState.id) || event.touches[0];
+  if (!touch) return;
+  touchState.lastX = touch.clientX;
+  touchState.lastY = touch.clientY;
+  const dx = touch.clientX - touchState.startX;
+  const dy = touch.clientY - touchState.startY;
+  if (!touchState.moved && Math.hypot(dx, dy) > 6) {
+    touchState.moved = true;
+    if (touchState.control && !view?.locked && !touchState.downSent) {
+      dispatchSyntheticMouse("mousedown", touchState.startX, touchState.startY, 1);
+      touchState.downSent = true;
+    }
+  }
+  if (!touchState.moved) return;
+  if (touchState.control) {
+    if (view && !view.locked && touchState.downSent) {
+      dispatchSyntheticMouse("mousemove", touch.clientX, touch.clientY, 1);
+    }
+  } else {
+    panX = clampPan(
+      touchState.startPan + dx,
+      fillViewportWidth,
+      fillContentWidth,
+    );
+    applyPanTransform();
+  }
+};
+
+const onFitTouchEnd = (event) => {
+  if (!portraitPhone()) return;
+  if (screenFitMode() !== SCREEN_FIT_HEIGHT) {
+    if (controlModeActive()) return;
+    if (event.type === "touchcancel") {
+      tapTrack = null;
+      return;
+    }
+    const changed = event.changedTouches && event.changedTouches[0];
+    if (
+      event.type === "touchend"
+      && event.touches.length === 0
+      && changed
+      && tapTrack
+      && changed.identifier === tapTrack.id
+    ) {
+      const started = tapTrack;
+      tapTrack = null;
+      const now = performance.now();
+      if (
+        now - started.at <= 350
+        && Math.hypot(changed.clientX - started.x, changed.clientY - started.y) <= 14
+      ) {
+        if (isDoubleTap(lastTap, started.x, started.y, now, { timeoutMs: 320, distancePx: 28 })) {
+          lastTap = null;
+          toggleScreenFit();
+        } else {
+          lastTap = { x: started.x, y: started.y, at: now };
+        }
+      }
+    }
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (!touchState) return;
+  if (touchState.kind === "pan") {
+    if (event.touches.length === 0 || event.type === "touchcancel") {
+      touchState = null;
+    } else if (event.touches.length !== touchState.count) {
+      touchState.count = event.touches.length;
+      touchState.startAvg = averageTouchX(event.touches);
+      touchState.startPan = panX;
+    }
+    return;
+  }
+  if (event.touches.length > 0) return;
+  const state = touchState;
+  touchState = null;
+  const changed = event.changedTouches && event.changedTouches[0];
+  const endX = changed ? changed.clientX : state.lastX;
+  const endY = changed ? changed.clientY : state.lastY;
+  if (event.type === "touchcancel") {
+    releaseSyntheticDrag(state, endX, endY);
+    return;
+  }
+  if (state.moved) {
+    releaseSyntheticDrag(state, endX, endY);
+    return;
+  }
+  if (state.control) {
+    if (view && !view.locked) {
+      if (!state.downSent) dispatchSyntheticMouse("mousedown", state.startX, state.startY, 1);
+      dispatchSyntheticMouse("mouseup", state.startX, state.startY, 0);
+    }
+    return;
+  }
+  const now = performance.now();
+  if (isDoubleTap(lastTap, state.startX, state.startY, now, { timeoutMs: 320, distancePx: 28 })) {
+    lastTap = null;
+    toggleScreenFit();
+  } else {
+    lastTap = { x: state.startX, y: state.startY, at: now };
+  }
+};
+
+const initScreenFit = () => {
+  const screen = $("screen");
+  if (!screen) return;
+  screen.addEventListener("touchstart", onFitTouchStart, { capture: true, passive: false });
+  screen.addEventListener("touchmove", onFitTouchMove, { capture: true, passive: false });
+  screen.addEventListener("touchend", onFitTouchEnd, { capture: true, passive: false });
+  screen.addEventListener("touchcancel", onFitTouchEnd, { capture: true, passive: false });
+  $("fit-toggle")?.addEventListener("click", toggleScreenFit);
+  window.addEventListener("resize", scheduleApplyDisplay);
+  PORTRAIT_PHONE.addEventListener?.("change", scheduleApplyDisplay);
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(scheduleApplyDisplay).observe(screen);
+  }
+  applyScreenFit();
+};
+
+initScreenFit();
 
 // The round trip to the server, so a slow picture can be told from a slow link.
 const ping = async () => {

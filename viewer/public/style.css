@@ -211,13 +211,21 @@ body.turn #screen canvas { box-shadow: 0 0 0 2px rgba(255,255,255,.85), 0 0 0 6p
 .icon svg { width: 15px; height: 15px; }
 .icon.small { width: 32px; height: 32px; }
 .icon.small svg { width: 15px; height: 15px; }
+.fit-toggle { display: none; }
+.fit-toggle svg rect.fit-tall { display: none; }
+body[data-screen-fit="height"] .fit-toggle svg rect.fit-wide { display: none; }
+body[data-screen-fit="height"] .fit-toggle svg rect.fit-tall { display: block; }
+@media (max-width: 700px) and (orientation: portrait) {
+  .fit-toggle { display: grid; }
+}
 
 /* Screen: the remote canvas is the window, floating straight over the sky. */
 .workspace { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; padding: 0 8px 8px; gap: 8px; }
 main { position: relative; flex: 1; min-width: 0; padding: 0; border-radius: var(--r-window); background: transparent; box-shadow: none; overflow: visible; }
-#screen { position: relative; width: 100%; height: 100%; overflow: visible; border-radius: 10px; }
-#screen > div { position: absolute; inset: 0; border-radius: 12px; overflow: visible !important; }
-#screen canvas { border-radius: 10px; overflow: hidden; box-shadow: var(--hairline), var(--lift-3); }
+#screen { position: relative; width: 100%; height: 100%; overflow: visible; border-radius: 10px; touch-action: none; }
+#screen > div { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border-radius: 12px; overflow: visible !important; }
+body[data-screen-fit="height"] #screen > div { justify-content: flex-start; overflow: hidden !important; }
+#screen canvas { flex: none; border-radius: 10px; overflow: hidden; box-shadow: var(--hairline), var(--lift-3); }
 #host-canvas { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; border-radius: 10px; overflow: hidden;
   background: var(--page); box-shadow: var(--hairline), var(--lift-3); pointer-events: none; }
 /* Compact mid-task steering capsule and live captions, floating over the screen. */
@@ -506,8 +514,6 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
   .turn-copy h2 { font-size: 24px; line-height: 28px; }
   .turn-actions .primary { flex: 1 1 100%; width: 100%; justify-content: center; }
   .workspace { padding: 4px 4px 4px; }
-  /* noVNC's canvas uses auto margins, which centre it in the pane; pin it to the top. */
-  #screen canvas { margin-top: 0 !important; }
 }
 
 @media (max-width: 480px) {
