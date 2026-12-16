@@ -404,7 +404,7 @@ test("tier differentiation: standard, careful and strict pause sets", async () =
   assert.equal((await strict.evaluate(benignClick())).decision, "allow");
   assert.equal((await strict.evaluate(hostBenign)).decision, "pause");
   const strictHost = await strict.evaluate(hostBenign);
-  assert.ok(strictHost.reason.includes("host-mode mutating"));
+  assert.ok(strictHost.reason.includes("click or type on your computer"));
 
   // Strict pauses broad desktop_launch even when no specific action class matches.
   const launchCalc = {
@@ -415,7 +415,7 @@ test("tier differentiation: standard, careful and strict pause sets", async () =
   };
   const strictLaunch = await strict.evaluate(launchCalc);
   assert.equal(strictLaunch.decision, "pause");
-  assert.ok(strictLaunch.reason.includes("broad app launches"));
+  assert.ok(strictLaunch.reason.includes("open an app"));
   assert.equal((await standard.evaluate(launchCalc)).decision, "allow");
   assert.equal((await careful.evaluate(launchCalc)).decision, "allow");
 

@@ -755,16 +755,32 @@ function sanitizeContext(ctx) {
   return out;
 }
 
+// Plain words for the approval card a human reads.
+const CLASS_PHRASES = Object.freeze({
+  purchase: "buy something",
+  payment: "make a payment",
+  destructive_command: "run a command that deletes or overwrites data",
+  account_or_security: "change account or security settings",
+  host_escalation: "open apps or run commands",
+  send_external: "send something outside this computer",
+  filesystem_delete: "delete files",
+  package_install: "install software",
+  privileged_command: "run a command as administrator",
+});
+
 function pauseReasonFor({ tier, classes, pausedClasses, specials, ctx }) {
+  const mode = `${tier.charAt(0).toUpperCase()}${tier.slice(1)} mode asks you first.`;
   if (specials.includes("desktop_launch") && pausedClasses.length === 0) {
-    return `Policy tier "${tier}" pauses broad app launches; approval is required.`;
+    return `Wants to open an app. ${mode}`;
   }
   if (specials.includes("host_mutating") && pausedClasses.length === 0) {
-    return `Policy tier "${tier}" pauses all host-mode mutating actions; approval is required.`;
+    return `Wants to click or type on your computer. ${mode}`;
   }
-  const target = ctx.app || ctx.windowTitle || ctx.executable || "this target";
-  const list = pausedClasses.length ? pausedClasses.join(", ") : specials.join(", ");
-  return `Policy tier "${tier}" pauses ${list} actions in ${target}; approval is required.`;
+  const target = ctx.app || ctx.windowTitle || ctx.executable || "";
+  const names = pausedClasses.length ? pausedClasses : specials;
+  const phrases = [...new Set(names.map((name) => CLASS_PHRASES[name] || String(name).replace(/_/g, " ")))];
+  const what = phrases.length > 1 ? `${phrases.slice(0, -1).join(", ")} and ${phrases.at(-1)}` : phrases[0];
+  return `Wants to ${what}${target ? ` in ${target}` : ""}. ${mode}`;
 }
 
 export function createPolicyEngine({

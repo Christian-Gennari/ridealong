@@ -11,11 +11,12 @@
 //   RIDEALONG_E2E_DISPLAY   X11 display to drive (default: $DISPLAY or :142)
 //   RIDEALONG_E2E_PORT      Viewer/driver port (default: 16191)
 //   RIDEALONG_E2E_CONFIG_DIR XDG config home containing ridealong/host.json
-//   RIDEALONG_RUNTIME_DIR   Short runtime dir for sockets (default /tmp/opencode/...)
+//   RIDEALONG_RUNTIME_DIR   Short runtime dir for sockets (default /tmp/ra-host-e2e-PORT)
 //   RIDEALONG_E2E_OUT_DIR   Directory for screenshots and logs
 //   RIDEALONG_E2E_DESKTOP_BIN  Path to release ridealong-desktop (auto-detected)
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,12 +27,12 @@ const PORT = Number(envIn.RIDEALONG_E2E_PORT || envIn.PORT || 16191);
 const BASE = envIn.RIDEALONG_E2E_BASE
   || (envIn.RIDEALONG_E2E_CONFIG_DIR
     ? path.dirname(path.resolve(envIn.RIDEALONG_E2E_CONFIG_DIR))
-    : path.join("/tmp/opencode", `ridealong-host-e2e-${PORT}`));
+    : path.join(os.tmpdir(), `ridealong-host-e2e-${PORT}`));
 const CONFIG_HOME = envIn.RIDEALONG_E2E_CONFIG_DIR || envIn.XDG_CONFIG_HOME || path.join(BASE, "config");
 const DATA_HOME = envIn.XDG_DATA_HOME || path.join(BASE, "data");
 const STATE_HOME = envIn.XDG_STATE_HOME || path.join(BASE, "state");
 const FILES_DIR = path.join(BASE, "files");
-const RUNTIME_DIR = envIn.RIDEALONG_RUNTIME_DIR || `/tmp/opencode/ra-host-e2e-${PORT}`;
+const RUNTIME_DIR = envIn.RIDEALONG_RUNTIME_DIR || `/tmp/ra-host-e2e-${PORT}`;
 const OUT_DIR = envIn.RIDEALONG_E2E_OUT_DIR || path.join(BASE, "out");
 const RIDEALONG = path.join(ROOT, "ridealong");
 const DESKTOP_BIN = envIn.RIDEALONG_E2E_DESKTOP_BIN

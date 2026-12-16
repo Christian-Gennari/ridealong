@@ -306,7 +306,7 @@ test("consequential action pauses for viewer approval; block sends zero input an
   assert.ok(firstTurn.body.classes.includes("destructive_command"));
   assert.equal(typeof firstTurn.body.signature, "string");
   assert.ok(firstTurn.body.signature.length > 0);
-  assert.match(firstTurn.body.reason, /destructive_command|pauses/i);
+  assert.match(firstTurn.body.reason, /deletes or overwrites data/i);
   await sleep(100);
   assert.equal(bridge.driver.calls.filter((entry) => entry.method === "type_text").length, 0, "no type before approval");
   const turnId = firstTurn.body && bridge.viewer.seen.filter((entry) => entry.path === "/api/turn").length
@@ -339,7 +339,7 @@ test("consequential action pauses for viewer approval; block sends zero input an
   await waitFor(() => bridge.viewer.turnPosts().length === 3, 3000, "strict launch approval turn");
   const launchTurn = bridge.viewer.turnPosts()[2];
   assert.equal(launchTurn.body.tool, "desktop_launch");
-  assert.match(launchTurn.body.reason, /broad app launches|pauses/i);
+  assert.match(launchTurn.body.reason, /open an app/i);
   bridge.viewer.answerTurn([...bridge.viewer.turns.keys()][2], "block");
   const launchBlocked = await launchPromise;
   assert.equal(launchBlocked.result.isError, true);
