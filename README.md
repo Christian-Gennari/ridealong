@@ -140,7 +140,7 @@ Under **Settings → Ask before acting on**, list domains where agents must get 
 
 ## Desktop apps and host takeover
 
-Ridealong is not limited to Brave. Every container ships with the native Rust `ridealong-desktop` driver so agents can launch, inspect, annotate, and drive Linux desktop applications right alongside the browser.
+Ridealong is not limited to Brave. Every container ships with the native Rust `ridealong-desktop` driver and a lightweight XFCE desktop, including XFCE Terminal, Thunar, Mousepad, Ristretto and Galculator, so agents can launch, inspect, annotate, and drive Linux desktop applications right alongside the browser.
 
 ### Container desktop vs. Host takeover
 
@@ -258,7 +258,7 @@ For JSON-configured clients such as **Cursor** or **Claude Desktop**:
   Viewer Server (:6086) ◄──► Web Viewer (noVNC + SSE + Steering + Voice + Guardrails)
 ```
 
-- **Inside the container:** `ridealong-desktop init` (Rust PID 1 subreaper) supervises `Xvfb`, a minimal window manager, Brave, `ridealong-desktop serve`, `x11vnc`, and the viewer server — automatically restarting crashed components and reaping orphaned session processes. Only the viewer port leaves the container; VNC, the desktop driver socket, and Brave's CDP port stay internal.
+- **Inside the container:** `ridealong-desktop init` (Rust PID 1 subreaper) supervises `Xvfb`, a lightweight XFCE desktop (`xfwm4`, `xfce4-panel`, `xfdesktop`; set `RIDEALONG_DESKTOP_SHELL=minimal` for the old matchbox shell), Brave, `ridealong-desktop serve`, `x11vnc`, and the viewer server — automatically restarting crashed components and reaping orphaned session processes. Only the viewer port leaves the container; VNC, the desktop driver socket, and Brave's CDP port stay internal.
 - **Persistent state:** Brave's profile, skills, routines, and memory live under `~/.ridealong-browser`, surviving container rebuilds and updates.
 
 ### Testing and contributing

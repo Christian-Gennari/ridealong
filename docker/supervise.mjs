@@ -72,6 +72,34 @@ export const pruneFiles = (files = process.env.RIDEALONG_FILES) => {
   }
 };
 
+export const XFCE_CONFIG_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "xfce");
+
+export const desktopShell = (env = process.env) => (
+  String(env.RIDEALONG_DESKTOP_SHELL || "").trim().toLowerCase() === "minimal" ? "minimal" : "xfce"
+);
+
+const copyMissingTree = (source, target) => {
+  let stat;
+  try { stat = fs.statSync(source); } catch { return; }
+  if (stat.isDirectory()) {
+    fs.mkdirSync(target, { recursive: true });
+    for (const entry of fs.readdirSync(source)) {
+      copyMissingTree(path.join(source, entry), path.join(target, entry));
+    }
+    return;
+  }
+  if (!stat.isFile() || fs.existsSync(target)) return;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.copyFileSync(source, target);
+};
+
+// Seed XFCE's per-channel settings on first start. Existing files stay as the user left them.
+export const ensureXfceConfig = ({ home = process.env.HOME || "/tmp/home", source = XFCE_CONFIG_DIR } = {}) => {
+  if (!home) return false;
+  copyMissingTree(source, path.join(home, ".config/xfce4"));
+  return true;
+};
+
 export const buildServices = (env = process.env) => {
   const resolution = env.RIDEALONG_RESOLUTION || "1920x1080";
   const files = env.RIDEALONG_FILES;
@@ -81,47 +109,67 @@ export const buildServices = (env = process.env) => {
   const desktopEnabled = env.RIDEALONG_DESKTOP !== "0";
   const desktopSock = env.RIDEALONG_DESKTOP_SOCK || "/tmp/ridealong/desktop.sock";
   const dbusSock = "/tmp/ridealong/dbus.sock";
+  const dbusAddress = `unix:path=${dbusSock}`;
+  const shell = desktopShell(env);
+  const home = env.HOME || "/tmp/home";
+  const xfceEnv = { HOME: home, DISPLAY: ":99", DBUS_SESSION_BUS_ADDRESS: dbusAddress };
+
+  const dbusService = {
+    name: "dbus",
+    before: () => {
+      fs.mkdirSync(path.dirname(dbusSock), { recursive: true });
+      fs.rmSync(dbusSock, { force: true });
+    },
+    cmd: "dbus-daemon",
+    args: ["--session", "--nofork", "--nopidfile", `--address=${dbusAddress}`],
+  };
+  const windowServices = shell === "xfce"
+    ? [
+      { name: "windows", dependsOn: ["display"], env: xfceEnv, cmd: "xfwm4", args: ["--compositor=off", "--sm-client-disable"] },
+      { name: "panel", dependsOn: ["display"], env: xfceEnv, cmd: "xfce4-panel", args: ["--sm-client-disable"] },
+      { name: "xfdesktop", dependsOn: ["display"], env: xfceEnv, cmd: "xfdesktop", args: ["--sm-client-disable"] },
+    ]
+    : [
+      { name: "windows", dependsOn: ["display"], cmd: "matchbox-window-manager", args: ["-use_titlebar", "no"] },
+    ];
+  const braveWindowArgs = shell === "xfce"
+    ? ["--start-maximized"]
+    : [
+      // Not --start-maximized: under matchbox it leaves the window 1px short, and the
+      // white root window shows as a line on the right and bottom of the viewer.
+      "--window-position=0,0", `--window-size=${resolution.replace("x", ",")}`,
+    ];
   const services = [
     { name: "display", cmd: "Xvfb", args: [":99", "-screen", "0", `${resolution}x24`, "-nolisten", "tcp", "-noreset", "-br"],
       before: () => { fs.rmSync(lock, { force: true }); fs.rmSync(socket, { force: true }); } },
-    { name: "windows", dependsOn: ["display"], cmd: "matchbox-window-manager", args: ["-use_titlebar", "no"] },
+    ...(shell === "xfce" ? [dbusService] : []),
+    ...windowServices,
     { name: "vnc", dependsOn: ["display"], cmd: "x11vnc", args: ["-display", ":99", "-forever", "-shared", "-localhost", "-rfbport", "5900", "-nopw", "-quiet"] },
     { name: "viewer", cmd: "node", args: ["/app/viewer/server.mjs"] },
     { name: "brave", dependsOn: ["display"], before: () => prepareProfile({ profile, files }), cmd: "brave-browser", args: [
       `--user-data-dir=${profile}`, "--remote-debugging-port=9222", "--password-store=basic",
       "--no-first-run", "--no-default-browser-check",
-      // Not --start-maximized: under matchbox it leaves the window 1px short, and the
-      // white root window shows as a line on the right and bottom of the viewer.
-      "--window-position=0,0", `--window-size=${resolution.replace("x", ",")}`,
+      ...braveWindowArgs,
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
       "--load-extension=/app/ridealong-cursor",
       // There's no GPU or GLX here: WebGL runs on the renderer Brave ships with.
       "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
     ] },
   ];
+  // The minimal shell keeps its old service list; XFCE needs the session bus for xfconfd.
+  if (shell !== "xfce" && desktopEnabled) services.push(dbusService);
   if (desktopEnabled) {
-    services.push(
-      {
-        name: "dbus",
-        before: () => {
-          fs.mkdirSync(path.dirname(dbusSock), { recursive: true });
-          fs.rmSync(dbusSock, { force: true });
-        },
-        cmd: "dbus-daemon",
-        args: ["--session", "--nofork", "--nopidfile", `--address=unix:path=${dbusSock}`],
+    services.push({
+      name: "desktop",
+      dependsOn: ["display"],
+      before: () => {
+        fs.mkdirSync(path.dirname(desktopSock), { recursive: true });
+        fs.rmSync(desktopSock, { force: true });
       },
-      {
-        name: "desktop",
-        dependsOn: ["display"],
-        before: () => {
-          fs.mkdirSync(path.dirname(desktopSock), { recursive: true });
-          fs.rmSync(desktopSock, { force: true });
-        },
-        env: { DBUS_SESSION_BUS_ADDRESS: `unix:path=${dbusSock}` },
-        cmd: "ridealong-desktop",
-        args: ["serve", "--socket", desktopSock, "--display", ":99"],
-      },
-    );
+      env: { DBUS_SESSION_BUS_ADDRESS: dbusAddress },
+      cmd: "ridealong-desktop",
+      args: ["serve", "--socket", desktopSock, "--display", ":99"],
+    });
   }
   return services;
 };
@@ -591,6 +639,16 @@ export const createSupervisor = (options = {}) => {
       fs.mkdirSync(gtkDir, { recursive: true });
       // So the file dialog you get in Control mode can find the shared folder.
       if (files) fs.writeFileSync(path.join(gtkDir, "bookmarks"), `file://${files} Shared files\n`);
+      if (desktopShell(env) === "xfce") {
+        try {
+          ensureXfceConfig({
+            home,
+            source: options.xfceConfigSource ?? env.RIDEALONG_XFCE_CONFIG ?? XFCE_CONFIG_DIR,
+          });
+        } catch (e) {
+          log(`supervise: xfce config: ${e.message}`);
+        }
+      }
     }
     try { pruneFiles(files); } catch (e) { log(`supervise: pruneFiles: ${e.message}`); }
     try { pruneProfileCache(profile); } catch (e) { log(`supervise: pruneProfileCache: ${e.message}`); }

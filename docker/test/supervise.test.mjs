@@ -5,7 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { createSupervisor, killGroup } from "../supervise.mjs";
+import {
+  XFCE_CONFIG_DIR,
+  buildServices,
+  createSupervisor,
+  desktopShell,
+  ensureXfceConfig,
+  killGroup,
+} from "../supervise.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -375,4 +382,107 @@ test("killGroup signals the negative process group id", () => {
     process.kill = originalKill;
   }
   assert.deepEqual(calls, [[-4242, "SIGTERM"]]);
+});
+
+test("desktopShell defaults to xfce and accepts minimal", () => {
+  assert.equal(desktopShell({}), "xfce");
+  assert.equal(desktopShell({ RIDEALONG_DESKTOP_SHELL: "" }), "xfce");
+  assert.equal(desktopShell({ RIDEALONG_DESKTOP_SHELL: "xfce" }), "xfce");
+  assert.equal(desktopShell({ RIDEALONG_DESKTOP_SHELL: "minimal" }), "minimal");
+  assert.equal(desktopShell({ RIDEALONG_DESKTOP_SHELL: "unknown" }), "xfce");
+});
+
+test("buildServices defaults to XFCE: xfwm4, panel and xfdesktop use the session bus and maximized Brave", () => {
+  const env = {
+    RIDEALONG_RESOLUTION: "1280x800",
+    RIDEALONG_FILES: "/tmp/files",
+    RIDEALONG_PROFILE: "/tmp/profile",
+    RIDEALONG_DESKTOP: "1",
+    HOME: "/tmp/home",
+  };
+  const services = buildServices(env);
+  assert.deepEqual(
+    services.map((s) => s.name),
+    ["display", "dbus", "windows", "panel", "xfdesktop", "vnc", "viewer", "brave", "desktop"],
+  );
+  const byName = new Map(services.map((s) => [s.name, s]));
+  assert.equal(byName.get("dbus").cmd, "dbus-daemon");
+  assert.ok(byName.get("dbus").args.includes("--address=unix:path=/tmp/ridealong/dbus.sock"));
+
+  assert.equal(byName.get("windows").cmd, "xfwm4");
+  assert.deepEqual(byName.get("windows").args, ["--compositor=off", "--sm-client-disable"]);
+  assert.equal(byName.get("panel").cmd, "xfce4-panel");
+  assert.equal(byName.get("xfdesktop").cmd, "xfdesktop");
+  assert.ok(!services.some((s) => s.cmd === "matchbox-window-manager"));
+  for (const name of ["windows", "panel", "xfdesktop"]) {
+    const svc = byName.get(name);
+    assert.deepEqual(svc.dependsOn, ["display"]);
+    assert.equal(svc.env.HOME, "/tmp/home");
+    assert.equal(svc.env.DBUS_SESSION_BUS_ADDRESS, "unix:path=/tmp/ridealong/dbus.sock");
+  }
+
+  const brave = byName.get("brave");
+  assert.ok(brave.args.includes("--start-maximized"), JSON.stringify(brave.args));
+  assert.ok(!brave.args.some((arg) => arg.startsWith("--window-size=")), JSON.stringify(brave.args));
+  assert.ok(!brave.args.some((arg) => arg.startsWith("--window-position=")), JSON.stringify(brave.args));
+});
+
+test("buildServices with minimal shell keeps matchbox and the fixed Brave window", () => {
+  const services = buildServices({
+    RIDEALONG_DESKTOP_SHELL: "minimal",
+    RIDEALONG_RESOLUTION: "1600x900",
+    RIDEALONG_FILES: "/tmp/files",
+    RIDEALONG_PROFILE: "/tmp/profile",
+    RIDEALONG_DESKTOP: "1",
+    HOME: "/tmp/home",
+  });
+  assert.deepEqual(
+    services.map((s) => s.name),
+    ["display", "windows", "vnc", "viewer", "brave", "dbus", "desktop"],
+  );
+  const byName = new Map(services.map((s) => [s.name, s]));
+  assert.equal(byName.get("windows").cmd, "matchbox-window-manager");
+  assert.deepEqual(byName.get("windows").args, ["-use_titlebar", "no"]);
+  assert.equal(byName.get("windows").env, undefined);
+  assert.equal(byName.get("panel"), undefined);
+  assert.equal(byName.get("xfdesktop"), undefined);
+  const brave = byName.get("brave");
+  assert.ok(brave.args.includes("--window-position=0,0"), JSON.stringify(brave.args));
+  assert.ok(brave.args.includes("--window-size=1600,900"), JSON.stringify(brave.args));
+  assert.ok(!brave.args.includes("--start-maximized"), JSON.stringify(brave.args));
+});
+
+test("buildServices keeps the session bus for XFCE when desktop tools are disabled", () => {
+  const services = buildServices({
+    RIDEALONG_DESKTOP: "0",
+    RIDEALONG_FILES: "/tmp/files",
+    RIDEALONG_PROFILE: "/tmp/profile",
+    HOME: "/tmp/home",
+  });
+  const names = services.map((s) => s.name);
+  assert.ok(names.includes("dbus"));
+  assert.ok(!names.includes("desktop"));
+  assert.ok(names.includes("panel"));
+});
+
+test("ensureXfceConfig seeds $HOME/.config/xfce4 once without overwriting user files", (t) => {
+  const dir = tempDir(t);
+  const source = path.join(dir, "source");
+  const home = path.join(dir, "home");
+  const sourceXml = path.join(source, "xfconf", "xfce-perchannel-xml");
+  fs.mkdirSync(sourceXml, { recursive: true });
+  fs.writeFileSync(path.join(sourceXml, "xfce4-panel.xml"), "<default-panel/>");
+  fs.writeFileSync(path.join(sourceXml, "xfwm4.xml"), "<default-wm/>");
+
+  assert.ok(fs.existsSync(path.join(XFCE_CONFIG_DIR, "xfconf", "xfce-perchannel-xml", "xfce4-panel.xml")));
+  ensureXfceConfig({ home, source });
+  const targetXml = path.join(home, ".config", "xfce4", "xfconf", "xfce-perchannel-xml");
+  assert.equal(fs.readFileSync(path.join(targetXml, "xfce4-panel.xml"), "utf8"), "<default-panel/>");
+  assert.equal(fs.readFileSync(path.join(targetXml, "xfwm4.xml"), "utf8"), "<default-wm/>");
+
+  fs.writeFileSync(path.join(targetXml, "xfce4-panel.xml"), "<user-panel/>");
+  fs.writeFileSync(path.join(sourceXml, "xfdesktop.xml"), "<default-desktop/>");
+  ensureXfceConfig({ home, source });
+  assert.equal(fs.readFileSync(path.join(targetXml, "xfce4-panel.xml"), "utf8"), "<user-panel/>");
+  assert.equal(fs.readFileSync(path.join(targetXml, "xfdesktop.xml"), "utf8"), "<default-desktop/>");
 });

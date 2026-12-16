@@ -19,6 +19,8 @@ RUN echo "refresh $REFRESH" \
  && apt-get install -y -qq --no-install-recommends \
       brave-browser xvfb x11vnc matchbox-window-manager procps \
       dbus at-spi2-core xclip xdg-utils xterm \
+      xfwm4 xfce4-panel xfdesktop4 xfconf xfce4-terminal thunar \
+      mousepad ristretto galculator adwaita-icon-theme \
       fonts-dejavu-core fonts-liberation fonts-noto-color-emoji fonts-wqy-microhei \
  && dpkg --force-depends --purge libgl1-mesa-dri libglx-mesa0 libllvm15 libz3-4 \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc/* /usr/share/man/* \
@@ -40,6 +42,8 @@ COPY skills skills
 COPY voice voice
 COPY ridealong-cursor ridealong-cursor
 COPY docker/supervise.mjs ./
+COPY docker/xfce xfce
+COPY docker/gtk-3.0/settings.ini /etc/gtk-3.0/settings.ini
 COPY docker/ridealong-mcp /usr/local/bin/ridealong-mcp
 COPY --from=driver-build /build/driver/target/release/ridealong-desktop /usr/local/bin/ridealong-desktop
 
