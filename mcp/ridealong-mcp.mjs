@@ -17,9 +17,6 @@ import { createLedgerStore } from "../shared/ledger.mjs";
 import { DEFAULT_DESKTOP_SOCK, MUTATING_DESKTOP_TOOLS } from "../shared/desktop-protocol.mjs";
 import { createDesktopClient } from "../desktop/client.mjs";
 import { createDesktopSessionAdapter } from "../desktop/session-adapter.mjs";
-import { createHostSessionAdapter } from "../host/containment.mjs";
-import { createSystemdContainment } from "../host/systemd.mjs";
-import { loadHostConfig } from "../host/config.mjs";
 import { DESKTOP_TOOLS, createDesktopToolHandler, isDesktopTool } from "../desktop/tools.mjs";
 import { createPolicyEngine, isValidStrictness } from "../shared/policy.mjs";
 import { hostPaths as hostProtocolPaths } from "../shared/host-protocol.mjs";
@@ -54,6 +51,15 @@ for (let i = 0; i < rawArgv.length; i += 1) {
   }
   argv.push(arg);
 }
+// Host-only modules: the container image ships no host/ folder, so load them
+// only when this server runs in host mode.
+const { createHostSessionAdapter, createSystemdContainment, loadHostConfig } = HOST_MODE
+  ? {
+    ...(await import("../host/containment.mjs")),
+    ...(await import("../host/systemd.mjs")),
+    ...(await import("../host/config.mjs")),
+  }
+  : {};
 const split = argv.indexOf("--");
 const hasChildCmd = split >= 0 && split < argv.length - 1;
 if (!HOST_MODE && !hasChildCmd) {
