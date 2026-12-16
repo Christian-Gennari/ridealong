@@ -20,6 +20,7 @@ import { createLedgerStore } from "../../shared/ledger.mjs";
 import {
   isPidAlive,
   isProcessGroupAlive,
+  killProcessGroup,
   readProcessStat,
   sleep,
 } from "../../shared/session-runtime.mjs";
@@ -29,6 +30,7 @@ import {
   DESKTOP_TOOLS,
   createDesktopToolHandler,
   isDesktopTool,
+  trimSnapshot,
 } from "../tools.mjs";
 
 const PNG_1X1_BASE64 =
@@ -1006,6 +1008,13 @@ setInterval(() => {}, 1000);
     try { process.kill(-launched.pgid, "SIGKILL"); } catch { /* already cleaned up */ }
     try { if (launched.pid) process.kill(launched.pid, "SIGKILL"); } catch { /* ignore */ }
   });
+  t.after(async () => {
+    const bus = ledger.read(sessionId)?.sessionBus;
+    if (bus?.pid) {
+      try { await killProcessGroup(bus.pgid || bus.pid, { termMs: 100 }); } catch { /* already gone */ }
+      try { process.kill(bus.pid, "SIGKILL"); } catch { /* ignore */ }
+    }
+  });
   assert.equal(launched.pgid, launched.pid);
   assert.equal(launched.home, path.join(sessionsRoot, sessionId, "home"));
 
@@ -1018,7 +1027,10 @@ setInterval(() => {}, 1000);
   assert.equal(info.display, ":99");
   assert.equal(info.gtk, "gail:atk-bridge");
   assert.equal(info.noAt, "0");
-  assert.equal(info.dbus, "unix:path=/run/user/1000/bus");
+  const busPath = path.join(sessionsRoot, sessionId, "dbus.sock");
+  assert.equal(info.dbus, `unix:path=${busPath}`);
+  assert.notEqual(info.dbus, "unix:path=/run/user/1000/bus");
+  assert.equal(fs.existsSync(busPath), true);
   assert.equal(info.extra, "yes");
   assert.equal(isPidAlive(info.child), true);
   assert.equal(isPidAlive(info.grand), true);
@@ -1028,6 +1040,10 @@ setInterval(() => {}, 1000);
   assert.ok(record.pids.includes(launched.pid));
   assert.ok(record.pgids.includes(launched.pid));
   assert.ok(record.scratchDirs.includes(path.join(sessionsRoot, sessionId)));
+  assert.ok(record.sessionBus && record.sessionBus.pid > 0);
+  assert.equal(record.sessionBus.address, info.dbus);
+  assert.equal(record.sessionBus.socket, busPath);
+  assert.equal(isPidAlive(record.sessionBus.pid), true);
   assert.ok(fs.existsSync(path.join(launched.home)));
   assert.ok(fs.existsSync(path.join(launched.home, ".config", "gtk-3.0", "bookmarks")));
 
@@ -1065,6 +1081,8 @@ setInterval(() => {}, 1000);
   assert.equal(isProcessGroupAlive(launched.pgid), false);
   assert.equal(fs.existsSync(path.join(sessionsRoot, sessionId)), false);
   assert.equal(fs.existsSync(launched.home), false);
+  assert.equal(fs.existsSync(busPath), false);
+  assert.equal(isPidAlive(record.sessionBus.pid), false);
 
   const releaseCalls = fake.findCalls("release_input");
   assert.equal(releaseCalls.length, 1);
@@ -1090,6 +1108,127 @@ setInterval(() => {}, 1000);
   assert.ok(await waitFor(() => init.ops.some((op) =>
     op.op === "unregister" && op.session === sessionId && op.pgid === launched.pgid,
   )));
+});
+
+test("desktop launch starts a private D-Bus bus per session and cleans env-marked detached children", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const scriptDir = path.join(root, "scripts");
+  fs.mkdirSync(scriptDir, { recursive: true });
+  const adapter = createDesktopSessionAdapter({
+    driver: null,
+    ledger,
+    sessionsRoot,
+    dbusAddress: "unix:path=/run/user/1000/bus",
+    allowlist: [process.execPath],
+  });
+  t.after(async () => {
+    for (const sid of ["sess-bus-a", "sess-bus-b"]) {
+      try { await adapter.cleanupDesktopSession(sid, { termMs: 100 }); } catch { /* best effort */ }
+    }
+  });
+
+  const launchScript = path.join(scriptDir, "bus-child.cjs");
+  fs.writeFileSync(launchScript, `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+process.on("SIGTERM", () => {});
+const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+  detached: true, stdio: "ignore", env: process.env,
+});
+child.unref();
+fs.writeFileSync(process.argv[2], JSON.stringify({
+  pid: process.pid,
+  child: child.pid,
+  dbus: process.env.DBUS_SESSION_BUS_ADDRESS,
+  session: process.env.RIDEALONG_SESSION_ID,
+}));
+setInterval(() => {}, 1000);
+`);
+  const infoA = path.join(root, "a.json");
+  const infoA2 = path.join(root, "a2.json");
+  const infoB = path.join(root, "b.json");
+  const launchedA = await adapter.launchApp({ sessionId: "sess-bus-a", app: process.execPath, args: [launchScript, infoA] });
+  const launchedB = await adapter.launchApp({ sessionId: "sess-bus-b", app: process.execPath, args: [launchScript, infoB] });
+  assert.ok(await waitFor(() => fs.existsSync(infoA) && fs.existsSync(infoB)));
+  await adapter.launchApp({ sessionId: "sess-bus-a", app: process.execPath, args: [launchScript, infoA2] });
+  assert.ok(await waitFor(() => fs.existsSync(infoA2)));
+  const a = JSON.parse(fs.readFileSync(infoA, "utf8"));
+  const a2 = JSON.parse(fs.readFileSync(infoA2, "utf8"));
+  const b = JSON.parse(fs.readFileSync(infoB, "utf8"));
+  assert.equal(a.session, "sess-bus-a");
+  assert.equal(b.session, "sess-bus-b");
+  assert.match(a.dbus, /^unix:path=.*sess-bus-a[\/]dbus\.sock$/);
+  assert.match(b.dbus, /^unix:path=.*sess-bus-b[\/]dbus\.sock$/);
+  assert.notEqual(a.dbus, b.dbus);
+  const recA = ledger.read("sess-bus-a");
+  const recB = ledger.read("sess-bus-b");
+  assert.ok(recA.sessionBus?.pid > 0);
+  assert.equal(recA.sessionBus.address, a.dbus);
+  assert.equal(recB.sessionBus.address, b.dbus);
+  assert.notEqual(recA.sessionBus.pid, recB.sessionBus.pid);
+  assert.equal(isPidAlive(recA.sessionBus.pid), true);
+  assert.equal(isPidAlive(recB.sessionBus.pid), true);
+  assert.equal(isPidAlive(a.child), true);
+
+  const cleanupA = await adapter.cleanupDesktopSession("sess-bus-a", { termMs: 100 });
+  assert.equal(cleanupA.verified, true, JSON.stringify(cleanupA));
+  assert.equal(isPidAlive(launchedA.pid), false);
+  assert.equal(isPidAlive(a2.pid), false);
+  assert.equal(isPidAlive(a.child), false, "setsid child with the session env marker was killed");
+  assert.equal(isPidAlive(recA.sessionBus.pid), false);
+  assert.equal(fs.existsSync(recA.sessionBus.socket), false);
+  assert.equal(isPidAlive(b.pid), true, "other session app survives");
+  assert.equal(isPidAlive(b.child), true, "other session detached child survives");
+  assert.equal(isPidAlive(recB.sessionBus.pid), true, "other session bus survives");
+
+  const cleanupB = await adapter.cleanupDesktopSession("sess-bus-b", { termMs: 100 });
+  assert.equal(cleanupB.verified, true, JSON.stringify(cleanupB));
+  assert.equal(isPidAlive(launchedB.pid), false);
+  assert.equal(isPidAlive(b.child), false);
+  assert.equal(isPidAlive(recB.sessionBus.pid), false);
+});
+
+test("cleanup kills marked processes and removes scratch even when the ledger lost desktop fields", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const scriptDir = path.join(root, "scripts");
+  fs.mkdirSync(scriptDir, { recursive: true });
+  const adapter = createDesktopSessionAdapter({
+    driver: null,
+    ledger,
+    sessionsRoot,
+    allowlist: [process.execPath],
+  });
+  const sessionId = "sess-lost";
+  t.after(async () => {
+    try { await adapter.cleanupDesktopSession(sessionId, { termMs: 100 }); } catch { /* best effort */ }
+  });
+  const launchScript = path.join(scriptDir, "lost-child.cjs");
+  fs.writeFileSync(launchScript, `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { detached: true, stdio: "ignore", env: process.env });
+child.unref();
+fs.writeFileSync(process.argv[2], JSON.stringify({ pid: process.pid, child: child.pid }));
+setInterval(() => {}, 1000);
+`);
+  const infoFile = path.join(root, "info.json");
+  await adapter.launchApp({ sessionId, app: process.execPath, args: [launchScript, infoFile] });
+  assert.ok(await waitFor(() => fs.existsSync(infoFile)));
+  const info = JSON.parse(fs.readFileSync(infoFile, "utf8"));
+  const bus = ledger.read(sessionId).sessionBus;
+  assert.ok(bus?.pid > 0);
+  // Simulate a heartbeat that wiped all desktop-owned fields from the ledger.
+  ledger.write(makeSessionRecord(sessionId));
+  const result = await adapter.cleanupDesktopSession(sessionId, { termMs: 100 });
+  assert.equal(result.verified, true, JSON.stringify(result));
+  assert.equal(isPidAlive(info.pid), false);
+  assert.equal(isPidAlive(info.child), false);
+  assert.equal(isPidAlive(bus.pid), false);
+  assert.equal(fs.existsSync(path.join(sessionsRoot, sessionId)), false);
 });
 
 test("cleanupDesktopSession restores clipboard only after agent writes and removes only safe scratch dirs", async (t) => {
@@ -1176,6 +1315,123 @@ test("desktop_launch denies invalid commands and reports immediate startup failu
   const record = ledger.read("fail-launch");
   assert.deepEqual(record.pids, []);
   assert.deepEqual(record.pgids, []);
+});
+
+test("mutating desktop tools with screenshot:true settle then return the screenshot image in the same reply", async (t) => {
+  const { handler: baseHandler } = createDefaultHandler();
+  const handler = async (req, sock) => {
+    if (req.method === "wait_for_change") {
+      return { changed: false, seq: 1, elapsedMs: 5, changedPixels: 0 };
+    }
+    return baseHandler(req, sock);
+  };
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const handle = createDesktopToolHandler({
+    driver: client,
+    adapter: {},
+    getLeaseToken: () => "lease-shot",
+  });
+
+  const shotClick = await handle("desktop_click", {
+    sessionId: "sess-shot",
+    x: 10,
+    y: 20,
+    screenshot: true,
+    settleMs: 50,
+    scale: 0.5,
+  });
+  assert.equal(shotClick.content[0].type, "text");
+  assert.equal(JSON.parse(shotClick.content[0].text).x, 10);
+  const image = shotClick.content.find((part) => part.type === "image");
+  assert.ok(image, JSON.stringify(shotClick.content));
+  assert.equal(image.data, PNG_1X1_BASE64);
+  assert.equal(image.mimeType, "image/png");
+  const dimensions = shotClick.content.filter((part) => part.type === "text").at(-1).text;
+  assert.match(dimensions, /640x480 pixels/);
+  const waitCalls = fake.findCalls("wait_for_change");
+  assert.ok(waitCalls.length >= 1);
+  assert.equal(waitCalls[0].params.sessionId, "sess-shot");
+  assert.equal(waitCalls[0].params.timeoutMs, 50);
+  assert.equal(waitCalls[0].params.pollMs, 25);
+  const screenshotCall = fake.findCalls("screenshot").at(-1);
+  assert.equal(screenshotCall.params.sessionId, "sess-shot");
+  assert.equal(screenshotCall.params.scale, 0.5);
+  assert.equal(fake.calls.findIndex((call) => call.method === "click")
+    < fake.calls.findIndex((call) => call.method === "wait_for_change"), true);
+
+  const beforeScreens = fake.findCalls("screenshot").length;
+  const plain = await handle("desktop_click", { sessionId: "sess-shot", x: 1, y: 2 });
+  assert.equal(plain.content.length, 1);
+  assert.equal(fake.findCalls("screenshot").length, beforeScreens, "screenshot defaults to false");
+
+  const focusShot = await handle("desktop_focus", {
+    sessionId: "sess-shot",
+    windowId: "0x1",
+    screenshot: true,
+    settleMs: 50,
+  });
+  assert.ok(focusShot.content.some((part) => part.type === "image"));
+  const batchShot = await handle("desktop_actions", {
+    sessionId: "sess-shot",
+    actions: [{ type: "click", x: 1, y: 2 }],
+    screenshot: true,
+    settleMs: 50,
+  });
+  assert.ok(batchShot.content.some((part) => part.type === "image"));
+  const keyShot = await handle("desktop_key", {
+    sessionId: "sess-shot",
+    key: "Enter",
+    screenshot: true,
+    settleMs: 50,
+  });
+  assert.ok(keyShot.content.some((part) => part.type === "image"));
+
+  for (const [name, args] of [
+    ["desktop_click", { sessionId: "sess-shot", x: 1, y: 2, screenshot: "yes" }],
+    ["desktop_key", { sessionId: "sess-shot", key: "Enter", screenshot: true, settleMs: -1 }],
+    ["desktop_type", { sessionId: "sess-shot", text: "x", screenshot: true, scale: 9 }],
+  ]) {
+    await assert.rejects(
+      handle(name, args),
+      (err) => err instanceof DesktopError && err.code === DESKTOP_ERROR.INVALID_ARGS,
+      `${name} rejects bad screenshot args`,
+    );
+  }
+
+  for (const name of [
+    "desktop_click", "desktop_double_click", "desktop_right_click", "desktop_type",
+    "desktop_key", "desktop_scroll", "desktop_drag", "desktop_actions", "desktop_launch",
+    "desktop_focus",
+  ]) {
+    const tool = DESKTOP_TOOLS.find((entry) => entry.name === name);
+    assert.equal(tool.inputSchema.properties.screenshot.type, "boolean", name);
+    assert.equal(tool.inputSchema.properties.settleMs.type, "integer", name);
+    assert.match(tool.description, /screenshot:true/, name);
+  }
+});
+
+test("trimSnapshot drops empty and invisible nodes and reattaches kept children", () => {
+  const snapshot = {
+    generation: 1,
+    windows: [{ id: "0x1", title: "App" }],
+    tree: [
+      { ref: "e1", role: "application", name: "app", bounds: { x: 0, y: 0, width: 800, height: 600 }, actions: [], states: [], windowId: "0x1" },
+      { ref: "e2", role: "panel", name: "", bounds: { x: 0, y: 0, width: 100, height: 20 }, actions: [], states: ["visible"], windowId: "0x1", parentRef: "e1" },
+      { ref: "e3", role: "push_button", name: "OK", bounds: { x: 1, y: 1, width: 20, height: 10 }, actions: ["Click"], states: ["visible"], windowId: "0x1", parentRef: "e2" },
+      { ref: "e4", role: "toggle_button", name: "Hidden", bounds: { x: 1, y: 1, width: 1, height: 1 }, actions: ["Click"], states: ["enabled"], windowId: "0x1", parentRef: "e2" },
+      { ref: "e5", role: "filler", name: "", bounds: { x: 0, y: 0, width: 1, height: 1 }, actions: [], states: ["visible"], windowId: "0x1", parentRef: "e2" },
+      { ref: "e6", role: "label", name: "Offscreen", bounds: { x: -2147483648, y: -2147483648, width: 1, height: 1 }, actions: [], states: ["enabled"], windowId: "0x1", parentRef: "e1" },
+    ],
+  };
+  const rawSize = Buffer.byteLength(JSON.stringify(snapshot));
+  const trimmed = trimSnapshot(snapshot);
+  assert.deepEqual(trimmed.tree.map((node) => node.ref), ["e1", "e3"]);
+  assert.equal(trimmed.tree[1].parentRef, "e1");
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) < rawSize);
+  assert.equal(trimSnapshot(snapshot, { includeHidden: true }), snapshot);
+  assert.deepEqual(trimSnapshot({ elements: [{ ref: "el-1" }] }).elements, [{ ref: "el-1" }]);
 });
 
 test("desktop_actions validates and normalizes actions, attaches lease and blocks in tutoring mode", async (t) => {

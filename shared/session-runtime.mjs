@@ -56,6 +56,35 @@ export function isProcessGroupAlive(pgid) {
   }
 }
 
+export async function killPids(pids, { termMs = 1000, pollMs = 25 } = {}) {
+  const targets = [...new Set((Array.isArray(pids) ? pids : [])
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 1 && n !== process.pid))];
+  const alive = () => targets.filter(isPidAlive);
+  let live = alive();
+  if (live.length === 0) return { alive: false, escalated: false };
+  const signal = (signalName) => {
+    for (const pid of targets) {
+      try { process.kill(pid, signalName); } catch (err) {
+        if (err?.code !== "ESRCH") { /* best effort */ }
+      }
+    }
+  };
+  signal("SIGTERM");
+  const poll = Math.max(1, Number(pollMs) || 1);
+  const termDeadline = Date.now() + Math.max(0, Number(termMs) || 0);
+  while ((live = alive()).length > 0 && Date.now() < termDeadline) {
+    await sleep(Math.min(poll, Math.max(1, termDeadline - Date.now())));
+  }
+  if (live.length === 0) return { alive: false, escalated: false };
+  signal("SIGKILL");
+  const killDeadline = Date.now() + Math.max(1000, Number(termMs) || 0);
+  while ((live = alive()).length > 0 && Date.now() < killDeadline) {
+    await sleep(poll);
+  }
+  return { alive: live.length > 0, escalated: true };
+}
+
 export async function killProcessGroup(pgid, { termMs = 2000, pollMs = 50 } = {}) {
   const n = Number(pgid);
   if (!Number.isInteger(n) || n <= 0) return { alive: false, escalated: false };
