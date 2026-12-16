@@ -2092,6 +2092,11 @@ fn presence_font() -> &'static Font {
     &PRESENCE_FONT
 }
 
+/// Force parsing the embedded presence font ahead of the first presence show.
+pub fn warm_presence_font() {
+    let _ = presence_font();
+}
+
 fn presence_text_width(text: &str, px: f32) -> f32 {
     let font = presence_font();
     text.chars()
@@ -2289,6 +2294,69 @@ pub fn render_overlay_rgba(
     status: Option<&OverlayStatus>,
 ) -> Vec<u8> {
     render_scene_rgba(width, height, annotations, cursor, status, None)
+}
+
+/// Exact rectangles covering the pixels whose alpha is non-zero. Adjacent
+/// identical horizontal runs on consecutive rows are merged vertically, so a
+/// hollow ring yields a thin ring of rectangles with an empty interior.
+pub fn opaque_bounding_rects(width: u32, height: u32, rgba: &[u8]) -> Vec<RectBounds> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    if rgba.len() < width_usize * height_usize * 4 {
+        return Vec::new();
+    }
+    let mut rects: Vec<RectBounds> = Vec::new();
+    let mut active: Vec<(u16, u16, usize)> = Vec::new();
+    let mut runs: Vec<(u16, u16)> = Vec::new();
+    let mut next_active: Vec<(u16, u16, usize)> = Vec::new();
+    for y in 0..height_usize {
+        let row_start = y * width_usize * 4;
+        runs.clear();
+        let mut x = 0usize;
+        while x < width_usize {
+            if rgba[row_start + x * 4 + 3] == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width_usize && rgba[row_start + x * 4 + 3] != 0 {
+                x += 1;
+            }
+            let run_width = (x - start).min(u16::MAX as usize) as u16;
+            runs.push((start.min(u16::MAX as usize) as u16, run_width));
+        }
+        next_active.clear();
+        for &(run_x, run_width) in &runs {
+            let mut merged = None;
+            for &(active_x, active_width, index) in &active {
+                if active_x == run_x && active_width == run_width {
+                    let rect = &mut rects[index];
+                    if rect.y as i64 + rect.height as i64 == y as i64 {
+                        rect.height = rect.height.saturating_add(1);
+                        next_active.push((run_x, run_width, index));
+                        merged = Some(());
+                    }
+                    break;
+                }
+            }
+            if merged.is_some() {
+                continue;
+            }
+            let index = rects.len();
+            rects.push(RectBounds {
+                x: run_x as i32,
+                y: y.min(i32::MAX as usize) as i32,
+                width: run_width as u32,
+                height: 1,
+            });
+            next_active.push((run_x, run_width, index));
+        }
+        std::mem::swap(&mut active, &mut next_active);
+    }
+    rects
 }
 
 // Compact 5x7 bitmap font (A-Z, 0-9 and common punctuation).
