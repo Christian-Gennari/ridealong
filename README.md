@@ -158,6 +158,8 @@ Every container is a complete lightweight computer: an XFCE desktop (panel, app 
 
 - **Fast perception:** `desktop_snapshot`, `desktop_screenshot`, `desktop_frame_delta`, and `desktop_wait_for_change` combine XShm/PipeWire tile-diff capture with EWMH/compositor windows and AT-SPI2 accessibility trees.
 - **Reliable input:** `desktop_click`, `desktop_type`, `desktop_key`, `desktop_actions` (batched sequences with per-step lease & panic checks), `desktop_launch`, and `desktop_windows`.
+- **Quiet presence on screen:** while an agent acts you see a thin edge glow, a small status pill ("Claude · Clicking on the desktop · Esc Esc stops") and a ring where it clicks. All of it disappears 2 seconds after the last action and never shows in agent screenshots. `RIDEALONG_PRESENCE` sets it: `minimal` (default in host takeover), `full` (default in the container) or `off`.
+- **Verify in one call:** pass `screenshot: true` to any desktop action to get the settled post-action screenshot in the same reply.
 - **Invisible click-through overlays:** `desktop_annotate` and `desktop_explain` draw click-through shapes and step callouts that are hidden from agent captures via a capture-sync barrier so annotations never pollute agent vision.
 
 ### Platform guides
