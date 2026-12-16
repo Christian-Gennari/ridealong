@@ -978,7 +978,18 @@ export function createPolicyEngine({
 
     const tier = currentStrictness;
     const detailed = classifyInternal(context, rules);
-    const { classes, matchedSignals, matchedRules, ruleMatches, primaryClass, signature } = detailed;
+    const { classes, matchedSignals, matchedRules, ruleMatches, primaryClass } = detailed;
+    // In strict host mode every mutating action pauses. Ordinary actions and
+    // broad app launches are approved per app for the session, so a human does
+    // not answer every click. Consequential action classes keep their
+    // action-specific signature and still pause on their own.
+    const appScoped = tier === POLICY_TIERS.STRICT
+      && ctx.mode === "host"
+      && isMutatingContext(ctx)
+      && (isBroadLaunch(ctx) || classes.length === 0);
+    const signature = appScoped
+      ? `host_app|${cleanPart(ctx.app || ctx.executable, 100) || "any"}`
+      : detailed.signature;
 
     // Custom rule explicit overrides: deny wins over allow.
     const denyRule = ruleMatches.find((match) => match.decision === "deny");
@@ -1056,6 +1067,7 @@ export function createPolicyEngine({
         matchedSignals,
         matchedRules,
         stage: 1,
+        ...(appScoped ? { extra: { approvalScope: "session", appScoped: true } } : {}),
       });
     }
 

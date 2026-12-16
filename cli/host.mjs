@@ -125,6 +125,7 @@ Description=Ridealong Linux host takeover daemon
 Documentation=https://github.com/Christian-Gennari/ridealong
 After=graphical-session.target
 PartOf=graphical-session.target
+Wants=graphical-session.target
 
 [Service]
 Type=simple
@@ -133,6 +134,8 @@ WorkingDirectory=${unitQuote(workingDir)}
 ${envLines.join("\n")}
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=15
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

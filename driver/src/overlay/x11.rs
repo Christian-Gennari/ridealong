@@ -406,10 +406,17 @@ impl X11Overlay {
             return Ok(());
         }
         self.capture_hidden = true;
+        let was_mapped = self.mapped;
         if self.mapped {
             self.unmap_internal()?;
         }
         self.sync()?;
+        if was_mapped && self.argb {
+            // With an active compositor the unmap is processed and the screen
+            // repainted asynchronously; give the compositor a frame so a
+            // following root capture cannot contain the stale overlay pixels.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
         Ok(())
     }
 

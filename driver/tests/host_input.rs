@@ -375,13 +375,22 @@ fn xinput2_helpers_filter_xtest_devices() {
     let mut xtest_ids = HashSet::new();
     xtest_ids.insert(4);
     xtest_ids.insert(5);
-    assert!(!raw_input::should_trigger_human_activity(4, &xtest_ids));
-    assert!(!raw_input::should_trigger_human_activity(5, &xtest_ids));
+    // Remote desktops inject through XTEST too, so XTEST sources can be human.
+    assert!(raw_input::should_trigger_human_activity(4, &xtest_ids));
+    assert!(raw_input::should_trigger_human_activity(5, &xtest_ids));
     assert!(raw_input::should_trigger_human_activity(6, &xtest_ids));
     assert!(raw_input::should_trigger_human_activity(
         9,
         &HashSet::new()
     ));
+
+    // Only matching driver-injected events are suppressed.
+    let tracker = raw_input::InjectionTracker::new();
+    tracker.record(raw_input::InjectedInputKind::ButtonPress, 1);
+    assert!(tracker.consume(raw_input::InjectedInputKind::ButtonPress, 1, 100));
+    assert!(tracker.consume(raw_input::InjectedInputKind::ButtonPress, 1, 100), "duplicate master copy is suppressed");
+    assert!(!tracker.consume(raw_input::InjectedInputKind::ButtonPress, 1, 200), "later external event is human");
+    assert_eq!(tracker.pending_len(), 1);
 }
 
 #[test]

@@ -515,9 +515,16 @@ export function createSystemdContainment({
     }
     runArgs.push(...setenvFlags, "--", app, ...argv);
 
+    // The private session bus is passed to the launched app with --setenv,
+    // but systemd-run itself must reach the user manager (private systemd
+    // socket / real session bus), not that private bus.
+    const systemdRunEnv = { ...spawnEnv };
+    delete systemdRunEnv.DBUS_SESSION_BUS_ADDRESS;
+    delete systemdRunEnv.DBUS_STARTER_ADDRESS;
+    delete systemdRunEnv.DBUS_STARTER_BUS_TYPE;
     const spawnOptions = {
       cwd: typeof cwd === "string" && cwd ? cwd : undefined,
-      env: spawnEnv,
+      env: systemdRunEnv,
       detached: true,
       shell: false,
       stdio: ["ignore", "ignore", "pipe"],
