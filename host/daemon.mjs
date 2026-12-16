@@ -258,7 +258,7 @@ export function createHostDaemon(options = {}) {
   const spawnDriverChild = () => {
     if (driverInjected || options.spawnDriver === false || driverChild) return;
     try {
-      const child = spawn(desktopBin, ["serve", "--host-mode"], {
+      const child = spawn(desktopBin, ["serve", "--host-mode", "--socket", desktopSock], {
         env: {
           ...process.env,
           ...(options.driverEnv || {}),
@@ -727,25 +727,16 @@ export function createHostDaemon(options = {}) {
     if (started) return getInfo();
     if (stopped) throw new Error("host daemon has already stopped");
 
-    try {
-      if (sessionAdapter && typeof sessionAdapter.sweepStaleSessions === "function") {
-        lastSweep = await sessionAdapter.sweepStaleSessions({ activeSessionIds: [] });
-      }
-    } catch (err) {
-      logger?.warn?.(`ridealong host: startup sweep failed: ${err?.message || err}`);
-    }
-
-    spawnDriverChild();
-    await refreshCapabilities();
-    await startUnixServer();
-
+    // Claim the port first: a second daemon must fail here, before it sweeps
+    // sessions, replaces sockets or starts a driver of its own.
     await new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
         void handleHttpRequest(req, res);
       });
       httpServer = server;
+      let listening = false;
       server.once("error", (err) => {
-        if (!started) {
+        if (!listening) {
           httpServer = null;
           reject(err);
         } else {
@@ -753,16 +744,41 @@ export function createHostDaemon(options = {}) {
         }
       });
       server.listen(desiredPort, bindHost, () => {
+        listening = true;
         const address = server.address();
         actualPort = address && typeof address === "object" ? address.port : desiredPort;
-        started = true;
-        if (options.startBridge !== false) {
-          bridge.startPolling?.();
-        }
-        startHeartbeat();
         resolve();
       });
     });
+
+    try {
+      try {
+        if (sessionAdapter && typeof sessionAdapter.sweepStaleSessions === "function") {
+          lastSweep = await sessionAdapter.sweepStaleSessions({ activeSessionIds: [] });
+        }
+      } catch (err) {
+        logger?.warn?.(`ridealong host: startup sweep failed: ${err?.message || err}`);
+      }
+
+      spawnDriverChild();
+      await refreshCapabilities();
+      await startUnixServer();
+    } catch (err) {
+      // Leave nothing behind when start fails: no driver, no open port.
+      await stopDriverChild().catch(() => {});
+      await new Promise((resolve) => {
+        if (!httpServer) return resolve();
+        httpServer.close(() => resolve());
+        httpServer = null;
+      });
+      throw err;
+    }
+
+    started = true;
+    if (options.startBridge !== false) {
+      bridge.startPolling?.();
+    }
+    startHeartbeat();
     return getInfo();
   };
 

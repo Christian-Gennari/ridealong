@@ -431,7 +431,17 @@ export const hostStart = async ({
         out(err?.message || String(err));
         resolve(127);
       });
-      child.on("exit", (exitCode, signal) => resolve(exitCode ?? (signal ? 128 : 1)));
+      // Pass stop signals on, so the daemon can stop its driver and sessions
+      // instead of being orphaned when this process is stopped.
+      const forward = {};
+      for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+        forward[sig] = () => { try { child.kill(sig); } catch { /* already gone */ } };
+        process.on(sig, forward[sig]);
+      }
+      child.on("exit", (exitCode, signal) => {
+        for (const [sig, fn] of Object.entries(forward)) process.off(sig, fn);
+        resolve(exitCode ?? (signal ? 128 : 1));
+      });
     });
     return code ?? 0;
   }
