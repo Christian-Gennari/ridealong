@@ -35,7 +35,11 @@ class Client {
 const results = [];
 const BASE = health().sessions; console.log("baseline sessions", BASE);
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${detail}`); };
-const leftovers = (tag) => dx(`ps -eo pid,pgid,sid,args | grep -F '${tag}' | grep -v grep`).trim();
+const leftovers = (tag) => {
+  const byArgs = dx(`ps -eo pid,pgid,sid,args | grep -F '${tag}' | grep -v grep`).trim();
+  const byEnv = dx(`for p in /proc/[0-9]*; do if tr '\\0' '\\n' < "$p/environ" 2>/dev/null | grep -qx 'RIDEALONG_E2E_TAG=${tag}'; then pid=\${p#/proc/}; echo "$pid $(tr '\\0' ' ' < "$p/cmdline" 2>/dev/null)"; fi; done`).trim();
+  return [byArgs, byEnv].filter(Boolean).join('\n');
+};
 
 async function waitClean(tag, ms = 20000) {
   const end = Date.now() + ms;
@@ -43,13 +47,14 @@ async function waitClean(tag, ms = 20000) {
   return false;
 }
 
-async function scenario(label, endHow, launchArgs) {
+async function scenario(label, endHow, launchArgs, { expectStarted = false } = {}) {
   const tag = `e2e${label}${Date.now() % 100000}`;
   const c = new Client('E2E-' + label); await c.init();
   const l = await c.call('desktop_launch', launchArgs(tag));
   if (l.isError) { check(`${label}: launch`, false, JSON.stringify(l.j)); return; }
   await sleep(1500);
   const before = leftovers(tag);
+  if (expectStarted) check(`${label}: started`, Boolean(before.trim()), before);
   const home = l.j.home;
   if (endHow === 'close') await c.close(); else { c.kill9(); }
   const clean = await waitClean(tag);
@@ -65,6 +70,55 @@ await scenario('kill9-xterm-shell-child', 'kill9', xtermSh('sleep 3002 # TAG\n')
 await scenario('setsid-escape', 'close', xtermSh('setsid sh -c "sleep 3003 # TAG" & sleep 3004 # TAG\n'));
 await scenario('double-fork-daemon', 'kill9', xtermSh('(sh -c "sleep 3005 # TAG" &) ; nohup sh -c "sleep 3006 # TAG" >/dev/null 2>&1 & sleep 3007 # TAG\n'));
 await scenario('direct-sleep', 'close', (tag) => ({ app: 'sh', args: ['-c', `sleep 3008 # ${tag}`] }));
+
+// XFCE GApplication single-instance apps: each session has its own D-Bus bus.
+const appLaunch = (app, extraArgs = () => []) => (tag) => ({
+  app,
+  args: extraArgs(tag),
+  env: { RIDEALONG_E2E_TAG: tag },
+});
+for (const [app, extraArgs] of [
+  ['mousepad', () => []],
+  ['xfce4-terminal', (tag) => ['--title', tag]],
+  ['thunar', () => []],
+]) {
+  const launch = appLaunch(app, extraArgs);
+  await scenario(`${app}-graceful`, 'close', launch, { expectStarted: true });
+  await scenario(`${app}-kill9`, 'kill9', launch, { expectStarted: true });
+}
+
+// Two concurrent sessions each launching mousepad get their own window and process.
+{
+  const stamp = Date.now() % 100000;
+  const tagA = `e2eMpA${stamp}`;
+  const tagB = `e2eMpB${stamp}`;
+  const a = new Client('E2E-mousepad-A');
+  const b = new Client('E2E-mousepad-B');
+  await a.init(); await b.init();
+  const launchA = { app: 'mousepad', env: { RIDEALONG_E2E_TAG: tagA } };
+  const launchB = { app: 'mousepad', env: { RIDEALONG_E2E_TAG: tagB } };
+  const la = await a.call('desktop_launch', launchA);
+  const lb = await b.call('desktop_launch', launchB);
+  check('mousepad concurrent: two launches succeeded', !la.isError && !lb.isError && la.j.pid !== lb.j.pid, JSON.stringify([la.j, lb.j]));
+  await sleep(2000);
+  check('mousepad concurrent: both processes run', Boolean(leftovers(tagA).trim()) && Boolean(leftovers(tagB).trim()), `A=${leftovers(tagA)} B=${leftovers(tagB)}`);
+  const [wa, wb] = await Promise.all([a.call('desktop_windows'), b.call('desktop_windows')]);
+  const mousepadWin = (res) => (res.j.windows || []).find((w) => /mousepad/i.test(`${w.wmClass || ''} ${w.title || ''}`) && w.owner === 'self');
+  const winA = mousepadWin(wa);
+  const winB = mousepadWin(wb);
+  check('mousepad concurrent: separate owned windows', Boolean(winA && winB && winA.id !== winB.id && winA.pid !== winB.pid),
+    JSON.stringify({ winA, winB }));
+  await a.close();
+  await sleep(3000);
+  const wbAfter = await b.call('desktop_windows');
+  const winBAfter = mousepadWin(wbAfter);
+  check('mousepad concurrent: B survives A close', Boolean(leftovers(tagB).trim()) && !leftovers(tagA).trim() && Boolean(winBAfter),
+    `A=${leftovers(tagA)} B=${leftovers(tagB)} winB=${JSON.stringify(winBAfter)}`);
+  await b.close();
+  const cleanA = await waitClean(tagA);
+  const cleanB = await waitClean(tagB);
+  check('mousepad concurrent: both reaped', cleanA && cleanB, JSON.stringify(health()));
+}
 
 // concurrent sessions: closing A must not touch B
 {

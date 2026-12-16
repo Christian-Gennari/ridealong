@@ -240,6 +240,12 @@ test("tools/list exposes browser_handover and desktop_* tools", async (t) => {
     assert.ok(names.includes(name), `${name} is listed`);
   }
   assert.equal(bridge.viewer.seen.filter((entry) => entry.path === "/api/session").length, 0);
+  const clickTool = listed.result.tools.find((tool) => tool.name === "desktop_click");
+  assert.equal(clickTool.inputSchema.properties.screenshot.type, "boolean");
+  assert.equal(clickTool.inputSchema.properties.settleMs.type, "integer");
+  assert.match(clickTool.description, /screenshot:true/);
+  const init = await bridge.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  assert.match(init.result.instructions, /screenshot:true/);
 
   const disabled = await startBridge(t, { desktop: false });
   const hidden = await disabled.request("tools/list", {});
@@ -296,6 +302,25 @@ test("desktop tools route without a Brave tab, respect control pause and pass th
   const locked = await bridge.call("desktop_click", { x: 999, y: 50 });
   assert.equal(locked.result.isError, true);
   assert.match(locked.result.content[0].text, /control_locked/);
+});
+
+test("desktop mutating tool with screenshot:true returns action and image in the same reply", async (t) => {
+  const bridge = await startBridge(t);
+  const res = await bridge.call("desktop_click", { x: 40, y: 50, screenshot: true, settleMs: 50 });
+  assert.equal(res.result.isError, undefined, JSON.stringify(res));
+  assert.equal(res.result.content[0].type, "text");
+  assert.equal(JSON.parse(res.result.content[0].text).x, 40);
+  const image = res.result.content.find((part) => part.type === "image");
+  assert.ok(image, JSON.stringify(res.result.content));
+  assert.equal(image.data, PNG_1X1_BASE64);
+  assert.equal(image.mimeType, "image/png");
+  const screenshotCall = bridge.driver.calls.find((call) => call.method === "screenshot");
+  assert.ok(screenshotCall);
+  assert.equal(screenshotCall.params.sessionId, "s1");
+  const waitCall = bridge.driver.calls.find((call) => call.method === "wait_for_change");
+  assert.ok(waitCall);
+  assert.equal(waitCall.params.sessionId, "s1");
+  assert.equal(waitCall.params.timeoutMs, 50);
 });
 
 test("desktop_launch cleans up subprocess, input, windows and scratch dir before session end", async (t) => {
