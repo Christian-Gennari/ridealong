@@ -472,6 +472,7 @@ test("systemd: launchInSessionSlice builds argv-only systemd-run commands (no sh
       PATH: process.env.PATH,
       DISPLAY: ":0",
       HOME: "/tmp/ridealong-home",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/private-session-bus",
       RIDEALONG_SESSION_ID: "sess-1",
     },
     description: "test launch",
@@ -501,6 +502,8 @@ test("systemd: launchInSessionSlice builds argv-only systemd-run commands (no sh
   assert.ok(prefix.includes(`--unit=${launched.unit}`));
   assert.ok(prefix.includes("--working-directory=/tmp"));
   assert.ok(prefix.includes("--setenv=RIDEALONG_SESSION_ID=sess-1"));
+  assert.ok(prefix.includes("--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/private-session-bus"));
+  assert.equal(call.options.env.DBUS_SESSION_BUS_ADDRESS, undefined, "systemd-run itself must not use the app's private bus");
   assert.equal(call.args[separator + 1], "echo");
   assert.deepEqual(call.args.slice(separator + 2), dangerousArgs);
   assert.equal(fs.existsSync("/tmp/ridealong-should-not-exist"), false);
@@ -915,6 +918,7 @@ test("daemon: HTTP auth, host checks, lease/human/panic/resume lifecycle, SSE an
     probe,
     logger,
     pollIntervalMs: 30,
+    viewer: false,
   });
 
   let sse = null;

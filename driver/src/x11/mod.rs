@@ -17,6 +17,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::session::DriverError;
 
 use self::input::select_spare_keycodes;
+use self::raw_input::InjectionTracker;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Atoms {
@@ -46,6 +47,7 @@ pub struct X11Backend {
     pub(crate) scanline_pad: u8,
     pub(crate) lsb_order: bool,
     pub(crate) fallback_clipboard: String,
+    pub(crate) injection_tracker: InjectionTracker,
 }
 
 pub(crate) fn connection_error(context: &str, error: impl std::fmt::Display) -> DriverError {
@@ -130,6 +132,7 @@ impl X11Backend {
             scanline_pad,
             lsb_order,
             fallback_clipboard: String::new(),
+            injection_tracker: InjectionTracker::new(),
         })
     }
 
@@ -139,6 +142,10 @@ impl X11Backend {
 
     pub fn has_xshm(&self) -> bool {
         self.has_xshm
+    }
+
+    pub fn injection_tracker(&self) -> InjectionTracker {
+        self.injection_tracker.clone()
     }
 
     pub fn has_shape(&self) -> bool {

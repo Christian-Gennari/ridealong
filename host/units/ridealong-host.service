@@ -1,5 +1,5 @@
 [Unit]
-Description=RideAlong Host Takeover Daemon
+Description=Ridealong Linux host takeover daemon
 Documentation=https://github.com/Christian-Gennari/ridealong
 After=graphical-session.target
 PartOf=graphical-session.target
@@ -8,12 +8,13 @@ Wants=graphical-session.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/env node %h/.local/share/ridealong/host/daemon.mjs
+WorkingDirectory=%h/.local/share/ridealong
+Environment=RIDEALONG_MODE=host
+Environment=RIDEALONG_CONFIG_DIR=%h/.config/ridealong
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
 KillMode=mixed
-Environment=NODE_ENV=production
-EnvironmentFile=-%h/.config/ridealong/host.env
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

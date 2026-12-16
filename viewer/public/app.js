@@ -1016,12 +1016,15 @@ const renderTurn = () => {
   else delete document.body.dataset.agent;
   $("theme-color").content = turn ? getComputedStyle(document.body).getPropertyValue("--c").trim() : "#cfeaf9";
   if (!turn) return;
-  const approval = turn.kind === "approval";
+  const approval = turn.kind === "approval" || turn.kind === "approve";
+  const where = turn.app || turn.host || "the desktop";
   $("turn-orb").dataset.agent = base(turn.agent);
   $("turn-title").textContent = approval ? `Allow ${turn.agent}?` : "Your turn";
-  $("done-label").textContent = approval ? "Allow for 10 minutes" : "Hand back";
+  $("done-label").textContent = approval
+    ? (turn.scope === "session" ? "Allow for session" : "Allow for 10 minutes")
+    : "Hand back";
   $("turn-block").hidden = !approval;
-  $("turn-reason").textContent = approval ? `${turn.agent} wants to click and type on ${turn.host}.` : `${turn.agent}: ${turn.reason}`;
+  $("turn-reason").textContent = approval ? `${turn.agent} wants to act in ${where}.` : `${turn.agent}: ${turn.reason}`;
   const fix = !view.turnHere ? `Go to ${turn.agent}'s tab` : mode === "watch" && !approval ? "Unlock the screen" : "";
   $("turn-fix").textContent = fix;
   $("turn-fix").hidden = !fix;
@@ -1087,9 +1090,9 @@ const unsubscribe = async () => {
 
 const notifyDevice = async (turn) => {
   if (pushing || !settings.notifications || document.hasFocus() || window.Notification?.permission !== "granted") return;
-  const approval = turn.kind === "approval";
+  const approval = turn.kind === "approval" || turn.kind === "approve";
   const title = approval ? `Allow ${turn.agent}?` : `Your turn: ${turn.agent}`;
-  const options = { body: approval ? `${turn.agent} wants to click and type on ${turn.host}.` : turn.reason, tag: "ridealong-turn", renotify: true, requireInteraction: true, icon: "/icon-192.png" };
+  const options = { body: approval ? `${turn.agent} wants to act in ${turn.app || turn.host || "the desktop"}.` : turn.reason, tag: "ridealong-turn", renotify: true, requireInteraction: true, icon: "/icon-192.png" };
   try {
     const registration = await worker;
     if (registration) return await registration.showNotification(title, options);
@@ -1114,9 +1117,9 @@ $("nudge-yes").addEventListener("click", async () => {
 $("nudge-no").addEventListener("click", () => { settings.nudged = true; save(); nudge(); });
 
 const flash = (turn) => {
-  const approval = turn.kind === "approval";
+  const approval = turn.kind === "approval" || turn.kind === "approve";
   $("turn-flash-title").textContent = approval ? `Allow ${turn.agent}?` : "Your turn";
-  $("turn-flash-text").textContent = approval ? `${turn.agent} wants to click and type on ${turn.host}.` : `${turn.agent}: ${turn.reason}`;
+  $("turn-flash-text").textContent = approval ? `${turn.agent} wants to act in ${turn.app || turn.host || "the desktop"}.` : `${turn.agent}: ${turn.reason}`;
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   $("turn-flash").hidden = true;
   void $("turn-flash").offsetWidth; // so a second request plays it again

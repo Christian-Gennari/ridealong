@@ -13,6 +13,7 @@ import {
   isPidAlive,
   killPids,
   killProcessGroup,
+  readProcessAncestry,
   verifyCleanResources,
 } from "../shared/session-runtime.mjs";
 import {
@@ -604,6 +605,56 @@ export function createHostSessionAdapter({
     };
   };
 
+  const positiveIdSet = (list) => new Set(
+    (Array.isArray(list) ? list : [])
+      .map(Number)
+      .filter((n) => Number.isInteger(n) && n > 1),
+  );
+
+  const isLiveSessionRecord = (record) => {
+    if (!record || typeof record !== "object" || typeof record.id !== "string" || !record.id) return false;
+    if (record.status === "verified") return false;
+    if (record.cleanup && record.cleanup.verified === true) return false;
+    return true;
+  };
+
+  const recordOwnsPid = (record, pid) => {
+    const targetPid = Number(pid);
+    if (!Number.isInteger(targetPid) || targetPid <= 0) return false;
+    const pids = positiveIdSet(record?.pids);
+    const pgids = positiveIdSet(record?.pgids);
+    if (pids.has(targetPid)) return true;
+    if (pgids.size === 0) return false;
+    for (const stat of readProcessAncestry(targetPid)) {
+      if (pids.has(stat.pid)) return true;
+      if (stat.pgrp !== null && pgids.has(stat.pgrp)) return true;
+      if (stat.session !== null && pgids.has(stat.session)) return true;
+    }
+    return false;
+  };
+
+  const classifyWindowOwner = ({ sessionId, pid } = {}) => {
+    const targetPid = Number(pid);
+    if (!Number.isInteger(targetPid) || targetPid <= 0) return "none";
+    let selfRecord = null;
+    if (typeof sessionId === "string" && sessionId) {
+      try {
+        assertSessionId(sessionId);
+        selfRecord = ledger.read(sessionId);
+      } catch {
+        selfRecord = null;
+      }
+      if (selfRecord && recordOwnsPid(selfRecord, targetPid)) return "self";
+    }
+    const records = typeof ledger.list === "function" ? ledger.list() : [];
+    for (const record of records) {
+      if (!record || record.id === sessionId) continue;
+      if (!isLiveSessionRecord(record)) continue;
+      if (recordOwnsPid(record, targetPid)) return "other_session";
+    }
+    return "none";
+  };
+
   const recordClipboardWrite = (sessionId, { previousText, writtenText } = {}) => {
     assertSessionId(sessionId);
     let saved = null;
@@ -944,6 +995,7 @@ export function createHostSessionAdapter({
   return {
     prepareSessionScratch,
     launchApp,
+    classifyWindowOwner,
     recordClipboardWrite,
     cleanupDesktopSession,
     startKeeper,
