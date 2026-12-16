@@ -15,6 +15,7 @@ import {
   normalizeReclaimPolicy,
 } from "../shared/host-protocol.mjs";
 import { parseKernelVersion } from "./systemd.mjs";
+import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 
 const BACKENDS = new Set(["auto", "x11", "wayland"]);
 let tmpCounter = 0;
@@ -33,6 +34,7 @@ export function defaultHostConfig() {
     unsafeNoSystemd: false,
     uinputEnabled: false,
     backend: "auto",
+    presence: "minimal",
   };
 }
 
@@ -61,6 +63,7 @@ export function normalizeHostConfig(raw = {}) {
     ? source.initialMode
     : defaults.initialMode;
   const backend = BACKENDS.has(source.backend) ? source.backend : "auto";
+  const presence = normalizePresenceMode(source.presence, { hostMode: true });
   const normalized = {
     ...source,
     port: normalizePort(source.port, defaults.port),
@@ -72,6 +75,7 @@ export function normalizeHostConfig(raw = {}) {
     unsafeNoSystemd: source.unsafeNoSystemd === true,
     uinputEnabled: source.uinputEnabled === true,
     backend,
+    presence,
   };
   if (typeof source.token === "string" && source.token) normalized.token = source.token;
   else delete normalized.token;

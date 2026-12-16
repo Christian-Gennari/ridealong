@@ -948,7 +948,7 @@ const notifyDevice = async (turn) => {
 
 // Without this, a request waits unseen whenever the viewer isn't in front of you.
 const nudge = () => {
-  const show = NOTIFY_OK && Notification.permission === "default" && !settings.notifications && !settings.nudged;
+  const show = Boolean(view?.turn) && NOTIFY_OK && Notification.permission === "default" && !settings.notifications && !settings.nudged;
   $("nudge").hidden = !show;
 };
 $("nudge-yes").addEventListener("click", async () => {
@@ -1057,6 +1057,7 @@ const render = () => {
   const paused = Boolean(view.humanActive || view.panicActive);
   $("panic-btn").hidden = !(view.hostMode || working || paused);
   renderHumanBanner();
+  nudge();
   renderTakeover(working, turn);
   renderTurn();
   announce();
@@ -1065,6 +1066,7 @@ const render = () => {
     b.setAttribute("aria-checked", String(b.dataset.mode === mode));
   });
   document.body.classList.toggle("in-control", !view.locked);
+  if (view.presence) document.body.dataset.presence = view.presence;
   $("brave-down").hidden = !view.braveDown;
   $("version").textContent = view.version;
   $("stale").hidden = !view.staleDays;

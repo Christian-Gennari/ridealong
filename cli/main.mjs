@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "./connect.mjs";
+import { PRESENCE_MODES, normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 import { hostCommand, readHostConfig, viewerLink } from "./host.mjs";
 import {
   WINDOWS, Fail, die, parseConfig, formatConfig, which, run, attach, launch, sleep,
@@ -37,6 +38,7 @@ const USAGE = `Usage: ridealong [--name NAME] <command>
               --port N                           Viewer port (default 6086)
               --https-port N                     Tailscale port (default 6087)
               --resolution WxH                   Screen size (default 1920x1080)
+              --presence minimal|full|off        Agent presence overlay (default full)
               --allow-host NAME                  Accept this address, for your own proxy
               --notify URL                       Push here when it's your turn
               --build                            Build from this checkout instead of downloading
@@ -207,6 +209,7 @@ const up = async (it, args, { refresh = false } = {}) => {
     token: c.RIDEALONG_TOKEN || "",
     image: c.RIDEALONG_IMAGE || "",
     desktopShell: process.env.RIDEALONG_DESKTOP_SHELL || c.RIDEALONG_DESKTOP_SHELL || "xfce",
+    presence: normalizePresenceMode(process.env.RIDEALONG_PRESENCE || c.RIDEALONG_PRESENCE, { hostMode: false }),
   };
   let build = false;
   // A named instance gets its own image tag, so building it never retags the
@@ -221,6 +224,7 @@ const up = async (it, args, { refresh = false } = {}) => {
       case "--port": s.port = v(); break;
       case "--https-port": s.httpsPort = v(); break;
       case "--resolution": s.resolution = v(); break;
+      case "--presence": s.presence = v(); break;
       case "--allow-host": s.allowedHosts = s.allowedHosts ? `${s.allowedHosts},${v()}` : v(); break;
       case "--notify": s.notify = v(); break;
       case "--build": build = true; break;
@@ -233,6 +237,7 @@ const up = async (it, args, { refresh = false } = {}) => {
     if (!/^\d+$/.test(value) || +value < 1 || +value > 65535) die(`${flag} needs a port number, not ${value}`);
   }
   if (!/^\d+x\d+$/.test(s.resolution)) die(`--resolution needs WIDTHxHEIGHT, not ${s.resolution}`);
+  if (!PRESENCE_MODES.includes(s.presence)) die(`--presence needs minimal, full or off, not ${s.presence}`);
   if (build && !CAN_BUILD) die("--build needs the source. Clone https://github.com/Christian-Gennari/ridealong and run it from there.");
   // Docker Desktop runs containers in a VM, so its host network is the VM's.
   if (s.hostNetwork === "1" && process.platform !== "linux") {
@@ -281,6 +286,7 @@ const up = async (it, args, { refresh = false } = {}) => {
     RIDEALONG_SERVED: c.RIDEALONG_SERVED || "0",
     RIDEALONG_RESOLUTION: s.resolution,
     RIDEALONG_DESKTOP_SHELL: s.desktopShell,
+    RIDEALONG_PRESENCE: s.presence,
     RIDEALONG_ALLOWED_HOSTS: s.allowedHosts,
     RIDEALONG_NOTIFY_URL: s.notify,
     RIDEALONG_PROFILE: s.profile,
@@ -413,7 +419,11 @@ const mcp = async (it, args) => {
     const script = path.join(ROOT, "mcp", "ridealong-mcp.mjs");
     if (!fs.existsSync(script)) die(`Host MCP server not found at ${script}`);
     const hostConfig = readHostConfig({ env: process.env }) || {};
-    const env = { ...process.env, RIDEALONG_MODE: "host" };
+    const env = {
+      ...process.env,
+      RIDEALONG_MODE: "host",
+      RIDEALONG_PRESENCE: normalizePresenceMode(process.env.RIDEALONG_PRESENCE ?? hostConfig.presence, { hostMode: true }),
+    };
     if (!env.RIDEALONG_HOST_URL && !env.VIEWER_URL) env.RIDEALONG_HOST_URL = `http://127.0.0.1:${hostConfig.port || 6086}`;
     if (hostConfig.token && !env.RIDEALONG_HOST_TOKEN) env.RIDEALONG_HOST_TOKEN = hostConfig.token;
     if (hostConfig.token && !env.VIEWER_TOKEN) env.VIEWER_TOKEN = hostConfig.token;

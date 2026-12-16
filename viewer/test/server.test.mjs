@@ -801,3 +801,12 @@ test("resuming after Stop clears the desktop driver's panic lock before unlockin
   assert.ok(unlockAt > clearAt, "lease unlock must follow the panic clear");
   await viewer.call("/api/session/end", { id });
 });
+
+test("presence defaults to full in container, minimal in host, and honors RIDEALONG_PRESENCE", async (t) => {
+  const full = api(await start(16341));
+  assert.equal((await full.call("/api/health")).presence, "full");
+  const minimal = api(await start(16342, { RIDEALONG_PRESENCE: "minimal" }));
+  assert.equal((await minimal.call("/api/health")).presence, "minimal");
+  const host = api(await start(16343, { HOST_MODE: "1" }));
+  assert.equal((await host.call("/api/health")).presence, "minimal");
+});

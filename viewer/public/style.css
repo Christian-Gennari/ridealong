@@ -99,19 +99,19 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: roun
 .orb.large { width: 64px; height: 64px; margin-bottom: 12px; }
 
 /* Top bar: a floating glass capsule over the sky. */
-.bar { position: relative; z-index: 2; flex: none; display: flex; align-items: center; gap: 20px; height: 48px; margin: 10px 12px; padding: 0 12px 0 14px;
-  border-radius: var(--r-card); background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+.bar { position: relative; z-index: 2; flex: none; display: flex; align-items: center; gap: 12px; height: 40px; margin: 6px 8px 4px; padding: 0 8px 0 10px;
+  border-radius: 12px; background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
   box-shadow: var(--highlight), var(--hairline), var(--lift-2); }
-.brand { flex: none; display: flex; align-items: center; gap: 6px; }
-.mark { width: 20px; height: 20px; stroke: var(--ink); stroke-width: 1.75; }
-.wordmark { font-size: 16px; font-weight: 600; letter-spacing: -.02em; line-height: 1; }
-.status { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; padding-left: 4px; }
-.status > .orb { width: 22px; height: 22px; }
+.brand { flex: none; display: flex; align-items: center; gap: 5px; }
+.mark { width: 18px; height: 18px; stroke: var(--ink); stroke-width: 1.75; }
+.wordmark { font-size: 14px; font-weight: 600; letter-spacing: -.02em; line-height: 1; }
+.status { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 2px; }
+.status > .orb { width: 18px; height: 18px; }
 .status > .orb.live { box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 22%, transparent); }
-.status-copy { display: flex; flex-direction: column; min-width: 0; line-height: 15px; }
-.who { font-size: 13px; font-weight: 500; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-copy { display: flex; flex-direction: column; min-width: 0; line-height: 13px; }
+.who { font-size: 12.5px; font-weight: 500; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who-note { color: var(--quiet); }
-.what { min-width: 0; color: var(--body); font-size: 13px; line-height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.what { min-width: 0; color: var(--body); font-size: 12px; line-height: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .what:empty { display: none; }
 .what b, .step b { font-weight: 400; color: var(--ink); }
 .host { padding: 0 5px; border-radius: 5px; background: var(--tray); color: var(--body); font: 11.5px/18px ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace; }
@@ -126,7 +126,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: roun
 
 /* Session picker */
 .picker { position: relative; flex: none; }
-.picker-button { position: relative; display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px 0 7px; border-radius: var(--r-pill); background: var(--glass);
+.picker-button { position: relative; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px 0 6px; border-radius: var(--r-pill); background: var(--glass);
   -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--highlight), var(--hairline), var(--lift-1); font-size: 13px; transition: background 120ms var(--ease), transform 120ms var(--ease); }
 .picker-button:hover, .picker-button[aria-expanded="true"] { background: color-mix(in srgb, var(--glass) 94%, var(--ink)); }
 .picker-button svg { width: 14px; height: 14px; color: var(--body); transition: transform 120ms var(--ease); }
@@ -150,7 +150,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: roun
 .picker-doing { color: var(--quiet); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .picker-tag { flex: none; padding: 2px 8px; border-radius: var(--r-pill); background: var(--ink); color: var(--on-ink); font-size: 11px; font-weight: 500; letter-spacing: .01em; }
 
-.actions { flex: none; display: flex; align-items: center; gap: 6px; }
+.actions { flex: none; display: flex; align-items: center; gap: 4px; }
 .primary { display: flex; align-items: center; gap: 9px; height: 56px; padding: 0 26px 0 30px; border-radius: var(--r-pill); font-size: 17px; font-weight: 500; letter-spacing: -.01em;
   background: var(--ink); color: var(--on-ink); box-shadow: var(--lift-2); animation: beckon 2.4s ease-in-out infinite; transition: background 120ms var(--ease), opacity 120ms var(--ease), transform 120ms var(--ease); }
 .primary:hover { background: color-mix(in srgb, var(--ink) 94%, var(--card)); }
@@ -188,37 +188,37 @@ body.turn #screen canvas { box-shadow: 0 0 0 2px rgba(255,255,255,.85), 0 0 0 6p
 .turn-flash span { max-width: 760px; font-size: clamp(17px, 2vw, 24px); line-height: 1.35; letter-spacing: -.015em; }
 @keyframes flash { 0% { opacity: 0; } 14% { opacity: 1; } 68% { opacity: 1; } 100% { opacity: 0; } }
 
-.segments { display: flex; gap: 2px; padding: 3px; border-radius: var(--r-pill); background: var(--tray); box-shadow: var(--well); }
-.segments button { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: var(--r-pill); font-size: 12.5px; color: var(--body); transition: color 120ms var(--ease), background 120ms var(--ease), box-shadow 120ms var(--ease), transform 120ms var(--ease); }
+.segments { display: flex; gap: 2px; padding: 2px; border-radius: var(--r-pill); background: var(--tray); box-shadow: var(--well); }
+.segments button { display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: var(--r-pill); font-size: 12px; color: var(--body); transition: color 120ms var(--ease), background 120ms var(--ease), box-shadow 120ms var(--ease), transform 120ms var(--ease); }
 .segments button svg { display: none; width: 13px; height: 13px; stroke-width: 1.75; margin-left: -2px; }
-.modes button { font-size: 12.5px; }
+.modes button { font-size: 12px; }
 .modes button[aria-checked="true"] svg { display: block; }
 .segments button[data-mode="control"][aria-checked="true"] { font-weight: 500; background: var(--ink); color: var(--on-ink); }
 .segments button:hover { color: var(--ink); background: var(--tray); }
 .segments button[aria-checked="true"], .segments button[aria-selected="true"] { background: var(--selected); color: var(--ink); box-shadow: var(--lift-1), var(--selected-ring); }
-.segments.compact button { height: 28px; padding: 0 11px; font-size: 12.5px; }
+.segments.compact button { height: 26px; padding: 0 10px; font-size: 12px; }
 
-.panic { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px 0 10px; border-radius: var(--r-pill); color: var(--danger); background: var(--glass);
+.panic { display: flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px 0 8px; border-radius: var(--r-pill); color: var(--danger); background: var(--glass);
   -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--highlight), var(--hairline), var(--lift-1);
   font-size: 12.5px; font-weight: 500; transition: background 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease); }
 .panic:hover { background: color-mix(in srgb, var(--danger) 12%, var(--glass)); }
 .panic:disabled { opacity: .5; cursor: default; }
-.panic svg { width: 13px; height: 13px; stroke-width: 1.75; }
+.panic svg { width: 12px; height: 12px; stroke-width: 1.75; }
 
-.icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--body); transition: background 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease); }
+.icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--body); transition: background 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease); }
 .icon:hover, .icon[aria-expanded="true"] { background: var(--tray); color: var(--ink); }
 #voice-btn[aria-pressed="true"] { background: var(--tray); color: var(--accent); box-shadow: var(--highlight), var(--hairline), var(--lift-1); }
-.icon svg { width: 16px; height: 16px; }
+.icon svg { width: 15px; height: 15px; }
 .icon.small { width: 32px; height: 32px; }
 .icon.small svg { width: 15px; height: 15px; }
 
 /* Screen: the remote canvas is the window, floating straight over the sky. */
-.workspace { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; padding: 0 12px 12px; gap: 12px; }
+.workspace { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; padding: 0 8px 8px; gap: 8px; }
 main { position: relative; flex: 1; min-width: 0; padding: 0; border-radius: var(--r-window); background: transparent; box-shadow: none; overflow: visible; }
-#screen { position: relative; width: 100%; height: 100%; overflow: visible; border-radius: 12px; }
+#screen { position: relative; width: 100%; height: 100%; overflow: visible; border-radius: 10px; }
 #screen > div { position: absolute; inset: 0; border-radius: 12px; overflow: visible !important; }
-#screen canvas { border-radius: 12px; overflow: hidden; box-shadow: var(--hairline), var(--lift-3); }
-#host-canvas { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; border-radius: 12px; overflow: hidden;
+#screen canvas { border-radius: 10px; overflow: hidden; box-shadow: var(--hairline), var(--lift-3); }
+#host-canvas { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; border-radius: 10px; overflow: hidden;
   background: var(--page); box-shadow: var(--hairline), var(--lift-3); pointer-events: none; }
 /* Compact mid-task steering capsule and live captions, floating over the screen. */
 .steer { position: absolute; left: 12px; bottom: 12px; z-index: 3; display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 6px 0 0;
@@ -287,13 +287,13 @@ main { position: relative; flex: 1; min-width: 0; padding: 0; border-radius: var
 .human-copy span { min-width: 0; color: var(--body); font-size: 13px; overflow-wrap: anywhere; }
 .human-banner .ghost { flex: none; height: 30px; padding: 0 14px; font-size: 12.5px; }
 
-.nudge { position: relative; z-index: 1; flex: none; align-self: center; display: flex; align-items: center; gap: 14px; width: calc(100% - 24px); max-width: 760px; margin: 0 0 12px; padding: 8px 8px 8px 18px; border-radius: var(--r-pill);
-  background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--highlight), var(--hairline), var(--lift-2); color: var(--body); font-size: 13.5px;
+.nudge { position: fixed; top: 52px; right: 12px; z-index: 6; display: flex; align-items: center; gap: 6px; width: auto; max-width: min(380px, calc(100vw - 24px)); margin: 0; padding: 5px 5px 5px 12px; border-radius: var(--r-pill);
+  background: var(--glass-float); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--highlight), var(--hairline), var(--lift-2); color: var(--body); font-size: 12px; line-height: 16px;
   animation: rise-in 220ms var(--ease); }
-.nudge span { flex: 1; }
-.nudge .link { margin-left: 0; color: var(--body); }
-.nudge .ghost { flex: none; }
-body.turn .nudge { display: none; }
+.nudge span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nudge .link { margin-left: 0; padding: 4px 7px; color: var(--body); font-size: 12px; white-space: nowrap; }
+.nudge .ghost { flex: none; height: 26px; padding: 0 11px; font-size: 12px; white-space: nowrap; }
+body.turn .nudge { top: auto; bottom: 12px; }
 
 /* Sidebar: a floating glass sheet beside the screen. */
 .panel { flex: none; display: flex; flex-direction: column; width: 320px; min-height: 0; border-radius: var(--r-window); background: var(--glass-strong);
@@ -471,38 +471,41 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
   .picker { order: 4; }
   .picker-list { position: fixed; left: 16px; right: 16px; top: auto; width: auto; margin-top: 8px; }
   #fullscreen { display: none; }
-  .workspace { padding: 0 12px 12px; }
+  .workspace { padding: 0 6px 6px; }
 }
 
 /* Phone: one 48px row of chrome, the screen flush to the top of its area, and a
    turn banner with room for the orb and title while Hand back stays full width. */
 @media (max-width: 560px) {
-  .bar { flex-wrap: nowrap; height: 48px; min-height: 48px; margin: 8px 8px 0; padding: 0 10px; gap: 8px; }
+  .bar { flex-wrap: nowrap; height: 40px; min-height: 40px; margin: 4px 6px 0; padding: 0 6px; gap: 4px; border-radius: 11px; }
   .status { display: none; }
   .wordmark { display: none; }
-  .brand { gap: 0; }
+  .brand { display: flex; }
   .picker { position: static; order: 0; }
-  .picker-button { gap: 6px; padding: 0 8px 0 6px; }
-  .picker-button .stack .orb { width: 20px; height: 20px; }
+  .picker-button { height: 30px; gap: 5px; padding: 0 7px 0 5px; }
+  .picker-button .stack .orb { width: 18px; height: 18px; }
   .picker-button .stack .orb + .orb { margin-left: -6px; }
-  .picker-button svg { width: 13px; height: 13px; }
+  .picker-button svg { width: 12px; height: 12px; }
   /* The count stays in the tree for screen readers; the orbs and chevron say it visually. */
   #picker-count { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
-  .actions { flex: 1; justify-content: flex-end; gap: 4px; }
-  .modes button { width: 40px; padding: 0; justify-content: center; gap: 0; font-size: 0; }
-  .modes button svg { display: block; width: 15px; height: 15px; margin: 0; }
+  .actions { flex: 1; justify-content: flex-end; gap: 2px; }
+  .modes { padding: 1px; }
+  .modes button { width: 34px; height: 28px; padding: 0; justify-content: center; gap: 0; font-size: 0; }
+  .modes button svg { display: block; width: 14px; height: 14px; margin: 0; }
+  .icon { width: 30px; height: 30px; }
+  .panic { height: 28px; padding: 0 8px 0 6px; }
   /* Static picker: the list aligns to the bar, so it can never spill past the viewport. */
-  .picker-list { position: absolute; left: auto; right: 12px; top: calc(100% + 8px); width: 320px; max-width: calc(100vw - 32px); margin-top: 0; }
-  .nudge { flex-wrap: wrap; width: calc(100% - 32px); margin: 12px 16px 0; padding: 12px 12px 12px 16px; border-radius: var(--r-card); gap: 8px; }
-  .nudge span { flex: 1 1 100%; }
-  .nudge .link { margin-left: 0; }
-  .nudge .ghost { margin-left: auto; }
-  .turn-banner { margin: 12px 12px 0; padding: 16px; }
-  .human-banner { width: calc(100% - 32px); max-width: none; margin: 12px 16px 0; border-radius: var(--r-card); }
-  .turn-banner .orb.large { width: 52px; height: 52px; }
-  .turn-copy h2 { font-size: 28px; line-height: 32px; }
+  .picker-list { position: absolute; left: auto; right: 8px; top: calc(100% + 6px); width: 320px; max-width: calc(100vw - 16px); margin-top: 0; }
+  .nudge { top: 48px; right: 6px; left: 6px; max-width: none; padding: 4px 4px 4px 10px; gap: 4px; font-size: 11.5px; line-height: 15px; }
+  body.turn .nudge { top: auto; bottom: 68px; }
+  .nudge .ghost { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .nudge .link { padding: 4px 5px; font-size: 11.5px; }
+  .turn-banner { margin: 8px 8px 0; padding: 14px; }
+  .human-banner { width: calc(100% - 16px); max-width: none; margin: 8px 8px 0; border-radius: var(--r-card); }
+  .turn-banner .orb.large { width: 44px; height: 44px; }
+  .turn-copy h2 { font-size: 24px; line-height: 28px; }
   .turn-actions .primary { flex: 1 1 100%; width: 100%; justify-content: center; }
-  .workspace { padding: 12px 16px 16px; }
+  .workspace { padding: 4px 4px 4px; }
   /* noVNC's canvas uses auto margins, which centre it in the pane; pin it to the top. */
   #screen canvas { margin-top: 0 !important; }
 }
@@ -515,7 +518,9 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 /* Fingers need bigger hit areas than cursors. */
 @media (pointer: coarse) {
   .icon, .icon.small { width: 40px; height: 40px; }
-  .picker-button, .segments button, .segments.compact button, .tabs.segments button, .filters button, .ghost, .takeover button, .keys .ghost, .panic, .human-banner .ghost, .control-bar .ghost, .control-bar .panic { height: 40px; }
+  .picker-button, .segments button, .segments.compact button, .tabs.segments button, .filters button, .ghost, .takeover button, .keys .ghost, .panic, .human-banner .ghost, .control-bar .ghost, .control-bar .panic { height: 36px; }
+  .bar .segments button, .bar .panic, .bar .icon, .bar .picker-button { height: 30px; }
+  .bar .icon { width: 32px; }
   .needs-you-actions .ghost, .needs-you-actions .primary { height: 36px; }
   .steer { height: 46px; }
   .steer input, .steer .ghost { height: 36px; }

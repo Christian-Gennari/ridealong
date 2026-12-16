@@ -79,6 +79,7 @@ test("host install writes a 0600 config and a systemd user unit pointing to host
   assert.deepEqual(config.allowHosts, ["viewer.example.com", "proxy.example.com"]);
   assert.equal(config.uinputEnabled, true);
   assert.equal(config.backend, "auto");
+  assert.equal(config.presence, "minimal");
   assert.equal(config.unsafeNoSystemd, false);
   assert.equal(config.initialMode, "watch");
   assert.match(config.token, /^[0-9a-f]{48}$/);
