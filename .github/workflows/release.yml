@@ -23,3 +23,103 @@ jobs:
       - run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # Native desktop driver binaries for every supported host platform. Linux
+  # targets build on every v* tag. macOS and Windows targets are gated on the
+  # RIDEALONG_ENABLE_CROSS_PLATFORM_RELEASE repository variable until the
+  # platform backends are enabled, so existing releases stay green.
+  #
+  # Signing and notarization are optional and gated on repository secrets:
+  #   macOS: MACOS_CERTIFICATE (base64 p12), MACOS_CERTIFICATE_PASSWORD,
+  #          MACOS_SIGNING_IDENTITY, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+  #   Windows: WINDOWS_CERTIFICATE (base64 pfx), WINDOWS_CERTIFICATE_PASSWORD
+  # When a secret is absent the corresponding signing/notarization step is
+  # skipped and the unsigned binary is uploaded with a warning in the job log.
+  driver:
+    name: Rust driver (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: ridealong-desktop
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: ridealong-desktop
+          - os: macos-13
+            target: x86_64-apple-darwin
+            bin: ridealong-desktop
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: ridealong-desktop
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: ridealong-desktop.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: driver
+    env:
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build driver
+        id: build
+        if: >-
+          contains(matrix.target, '-unknown-linux') ||
+          vars.RIDEALONG_ENABLE_CROSS_PLATFORM_RELEASE == 'true'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Sign macOS binary
+        if: >-
+          runner.os == 'macOS' && steps.build.outcome == 'success' &&
+          env.MACOS_CERTIFICATE != ''
+        shell: bash
+        run: |
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$RUNNER_TEMP/keychain-password" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$RUNNER_TEMP/keychain-password" build.keychain
+          security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$RUNNER_TEMP/keychain-password" build.keychain
+          codesign --force --timestamp --options runtime \
+            --sign "$MACOS_SIGNING_IDENTITY" \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+      - name: Notarize macOS binary
+        if: >-
+          runner.os == 'macOS' && steps.build.outcome == 'success' &&
+          env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != ''
+        shell: bash
+        run: |
+          ditto -c -k --keepParent "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$RUNNER_TEMP/ridealong-desktop.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/ridealong-desktop.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+      - name: Sign Windows binary
+        if: >-
+          runner.os == 'Windows' && steps.build.outcome == 'success' &&
+          env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          & $signtool sign /fd SHA256 /f $certPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td SHA256 "target\${{ matrix.target }}\release\${{ matrix.bin }}"
+      - name: Upload driver artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ridealong-desktop-${{ matrix.target }}
+          path: driver/target/${{ matrix.target }}/release/${{ matrix.bin }}
+          retention-days: 14

@@ -1,0 +1,19 @@
+[Unit]
+Description=RideAlong Host Takeover Daemon
+Documentation=https://github.com/Christian-Gennari/ridealong
+After=graphical-session.target
+PartOf=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node %h/.local/share/ridealong/host/daemon.mjs
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+KillMode=mixed
+Environment=NODE_ENV=production
+EnvironmentFile=-%h/.config/ridealong/host.env
+
+[Install]
+WantedBy=graphical-session.target

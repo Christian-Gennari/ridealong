@@ -15,6 +15,11 @@
   "files": [
     "ridealong",
     "cli/*.mjs",
+    "shared/*.mjs",
+    "host/*.mjs",
+    "host/platform/*.mjs",
+    "host/units/*",
+    "desktop/client.mjs",
     "compose.yaml",
     "compose.host.yaml",
     "docker/seccomp.json",

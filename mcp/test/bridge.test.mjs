@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -125,7 +126,7 @@ const startBridge = async (env = {}, cwd, routes = {}, hooks = {}) => {
   const restartViewer = () => { known = new Set(); };
   const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
   const lastId = () => id;
-  return { call, request, notify, lastId, calls, seen, count, end, created, reloads, restartViewer };
+  return { call, request, notify, lastId, calls, seen, count, end, created, reloads, restartViewer, child };
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -809,4 +810,114 @@ test("browser_wait_for gets its own time on top of the limit", async () => {
   const answer = await bridge.call("browser_wait_for", { time: 0.5 });
   assert.deepEqual(texts(answer), ["did browser_wait_for"]);
   assert.deepEqual(bridge.reloads, []);
+});
+
+// Teardown must close the session's tabs before telling the viewer the session
+// ended, and wait for the viewer's acknowledgement before exiting.
+test("tabs are closed before /api/session/end runs and the bridge waits for it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-order-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const FAKE_BROWSER = path.join(dir, "browser.json");
+  fs.writeFileSync(FAKE_BROWSER, JSON.stringify({ pages: [], next: 0 }));
+  let endBody = null;
+  let pagesAtEnd = null;
+  let endFinished = false;
+  const bridge = await startBridge({ FAKE_BROWSER }, undefined, {
+    "/api/session/end": async (req) => {
+      endBody = req.body;
+      pagesAtEnd = JSON.parse(fs.readFileSync(FAKE_BROWSER, "utf8")).pages.map((p) => p.id);
+      await sleep(100);
+      endFinished = true;
+      return { ok: true, verified: true };
+    },
+  });
+  await bridge.call("browser_navigate", { url: "https://a.test/1" });
+  assert.ok(JSON.parse(fs.readFileSync(FAKE_BROWSER, "utf8")).pages.some((p) => p.id === TARGET));
+  const exited = new Promise((resolve) => bridge.child.once("exit", resolve));
+  bridge.end();
+  for (let i = 0; i < 100 && !endBody; i++) await sleep(20);
+  assert.ok(endBody, "the bridge called /api/session/end");
+  assert.ok(!pagesAtEnd.includes(TARGET), `tab was still open when /api/session/end ran: ${pagesAtEnd}`);
+  assert.equal(endBody.alreadyClosed, true);
+  assert.ok(Array.isArray(endBody.tabs) && endBody.tabs.includes(TARGET));
+  await Promise.race([exited, sleep(3000)]);
+  assert.equal(endFinished, true, "the bridge waited for the viewer's teardown result");
+});
+
+const isAlive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+};
+const waitGone = async (pids, timeoutMs = 2000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pids.every((pid) => !isAlive(pid))) return true;
+    await sleep(25);
+  }
+  return pids.every((pid) => !isAlive(pid));
+};
+const startGrandchildBridge = async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-grandchild-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, "pids.json");
+  const bridge = await startBridge({ FAKE_GRANDCHILD_PID_FILE: pidFile });
+  await bridge.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+  for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await sleep(20);
+  assert.ok(fs.existsSync(pidFile), "the fake Playwright wrote its PIDs");
+  const pids = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+  t.after(() => {
+    for (const pid of [pids.child, pids.grand]) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
+  assert.ok(isAlive(pids.child) && isAlive(pids.grand));
+  return { bridge, fakePid: pids.child, grandPid: pids.grand };
+};
+
+test("closing bridge stdin kills the Playwright child and its lingering grandchild", async (t) => {
+  const { bridge, fakePid, grandPid } = await startGrandchildBridge(t);
+  const started = Date.now();
+  bridge.end();
+  assert.ok(await waitGone([fakePid, grandPid], 2000), "process group remained alive");
+  assert.ok(Date.now() - started < 2000);
+});
+
+test("SIGTERM to the bridge kills the Playwright child and its lingering grandchild", async (t) => {
+  const { bridge, fakePid, grandPid } = await startGrandchildBridge(t);
+  const started = Date.now();
+  bridge.child.kill("SIGTERM");
+  assert.ok(await waitGone([fakePid, grandPid], 2000), "process group remained alive");
+  assert.ok(Date.now() - started < 2000);
+});
+
+test("the bridge registers and unregisters its process group with the subreaper init", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-init-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sockPath = path.join(dir, "init.sock");
+  const messages = [];
+  const initServer = net.createServer((socket) => {
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk.toString();
+      for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
+        try { messages.push(JSON.parse(buf.slice(0, at))); } catch { /* not ours */ }
+        buf = buf.slice(at + 1);
+      }
+    });
+  });
+  await new Promise((resolve) => initServer.listen(sockPath, resolve));
+  t.after(() => initServer.close());
+  const bridge = await startBridge({ RIDEALONG_INIT_SOCK: sockPath });
+  await bridge.call("browser_snapshot");
+  for (let i = 0; i < 50 && !messages.some((m) => m.op === "register"); i++) await sleep(20);
+  const registered = messages.find((m) => m.op === "register");
+  assert.ok(registered, "register was sent");
+  assert.equal(typeof registered.session, "string");
+  assert.equal(typeof registered.pgid, "number");
+  assert.ok(registered.session.length > 0);
+  bridge.end();
+  for (let i = 0; i < 100 && !messages.some((m) => m.op === "unregister"); i++) await sleep(20);
+  const unregistered = messages.find((m) => m.op === "unregister");
+  assert.ok(unregistered, "unregister was sent on clean finish");
+  assert.equal(unregistered.session, registered.session);
+  assert.equal(unregistered.pgid, registered.pgid);
 });

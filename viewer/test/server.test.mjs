@@ -6,10 +6,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { createRequire } from "node:module";
+import WebSocket from "ws";
 
 const ece = createRequire(import.meta.url)("http_ece");
 
@@ -353,12 +355,449 @@ test("a killed agent leaves none of its tabs behind", async () => {
     res.end(JSON.stringify(req.url === "/json/list" ? [main, popup, other].map((id) => ({ id, type: "page" })) : {}));
   });
   await new Promise((resolve) => cdp.listen(16291, "127.0.0.1", resolve));
-  const b = api(await start(16290, { CDP_PORT: "16291" }));
+  const b = api(await start(16290, { CDP_PORT: "16291", RIDEALONG_SESSION_LOST_MS: "600" }));
   const id = await b.join("Claude");
   await b.call("/api/session/target", { id, target: main });
   await b.call("/api/session/beat", { id, tabs: [main, popup] });
-  // No more beats: the viewer gives up on it after 35 seconds.
-  await new Promise((resolve) => setTimeout(resolve, 41000));
+  // No more beats: the viewer gives up on it after 600 ms.
+  for (let i = 0; i < 50 && closed.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 100));
   cdp.close();
   assert.deepEqual(closed, [main, popup]);
+});
+
+test("ending a session waits for close retries before dropping it", async (t) => {
+  const main = "A".repeat(32);
+  const attempts = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) {
+      const id = req.url.split("/").pop();
+      attempts.push(id);
+      const count = attempts.filter((x) => x === id).length;
+      if (count <= 2) { res.writeHead(500, { "Content-Type": "application/json" }); return res.end("{}"); }
+    }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([{ id: main, type: "page" }]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16293, "127.0.0.1", resolve));
+  const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-ledger-"));
+  t.after(() => {
+    cdp.close();
+    fs.rmSync(ledgerDir, { recursive: true, force: true });
+  });
+  const c = api(await start(16292, { CDP_PORT: "16293", RIDEALONG_LEDGER_DIR: ledgerDir }));
+  const id = await c.join("Claude");
+  await c.call("/api/activity", { session: id, text: "Working" });
+  await c.call("/api/session/target", { id, target: main });
+  let settled = false;
+  const ending = c.call("/api/session/end", { id, tabs: [main], alreadyClosed: true }).then((r) => { settled = true; return r; });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(settled, false, "end waits for the close retries");
+  const during = await c.call("/api/health");
+  assert.equal(during.closingSessions, 1);
+  assert.equal(during.sessions, 0);
+  assert.deepEqual((await c.view()).sessions, []);
+  const ledgerFile = path.join(ledgerDir, `${id}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(ledgerFile, "utf8")).status, "closing");
+  assert.deepEqual(await ending, { status: 200, ok: true, verified: true });
+  assert.equal(attempts.filter((x) => x === main).length, 3);
+  const after = await c.call("/api/health");
+  assert.equal(after.closingSessions, 0);
+  assert.equal(after.sessions, 0);
+  assert.equal(after.cleanupIncidents, 0);
+  assert.equal(fs.existsSync(ledgerFile), false);
+});
+
+test("ending a session closes popups found by its opener chain before dropping it", async (t) => {
+  const main = "1".repeat(32);
+  const second = "2".repeat(32);
+  const popup = "3".repeat(32);
+  const popup2 = "4".repeat(32);
+  const other = "5".repeat(32);
+  const closed = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) closed.push(req.url.split("/").pop());
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([
+        { id: main, type: "page" },
+        { id: second, type: "page" },
+        { id: other, type: "page" },
+        { id: popup2, type: "page", openerId: popup },
+        { id: popup, type: "page", openerId: main },
+      ]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16295, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16294, { CDP_PORT: "16295" }));
+  const id = await c.join("Claude");
+  await c.call("/api/session/target", { id, target: main });
+  assert.deepEqual(await c.call("/api/session/end", { id, tabs: [main, second], alreadyClosed: true }), { status: 200, ok: true, verified: true });
+  assert.deepEqual(closed, [main, second, popup, popup2]);
+  assert.ok(!closed.includes(other));
+  const health = await c.call("/api/health");
+  assert.equal(health.sessions, 0);
+  assert.equal(health.closingSessions, 0);
+});
+
+test("a heartbeat while a session is closing merges tabs and does not revive it", async (t) => {
+  const [main, popup] = ["A", "B"].map((c) => c.repeat(32));
+  const closed = [];
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) {
+      const id = req.url.split("/").pop();
+      closed.push(id);
+      setTimeout(() => res.end("{}"), 120);
+      return;
+    }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([main, popup].map((id) => ({ id, type: "page" }))));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16297, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16296, { CDP_PORT: "16297" }));
+  const id = await c.join("Claude");
+  await c.call("/api/activity", { session: id, text: "Working" });
+  await c.call("/api/session/target", { id, target: main });
+  const ending = c.call("/api/session/end", { id });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const beat = await c.call("/api/session/beat", { id, tabs: [main, popup] });
+  assert.deepEqual(beat, { status: 200, closing: true });
+  assert.deepEqual((await c.view()).sessions, []);
+  const during = await c.call("/api/health");
+  assert.equal(during.closingSessions, 1);
+  assert.equal(during.sessions, 0);
+  assert.deepEqual(await ending, { status: 200, ok: true, verified: true });
+  assert.deepEqual(closed, [main, popup]);
+  const after = await c.call("/api/health");
+  assert.equal(after.sessions, 0);
+  assert.equal(after.closingSessions, 0);
+});
+
+test("a tab that never closes hits the teardown deadline and records an incident", async (t) => {
+  const main = "A".repeat(32);
+  const cdp = http.createServer((req, res) => {
+    if (req.url.startsWith("/json/close/")) { res.writeHead(500, { "Content-Type": "application/json" }); return res.end("{}"); }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify([{ id: main, type: "page" }]));
+    }
+    res.end("{}");
+  });
+  await new Promise((resolve) => cdp.listen(16299, "127.0.0.1", resolve));
+  t.after(() => cdp.close());
+  const c = api(await start(16298, { CDP_PORT: "16299", RIDEALONG_CLOSE_DEADLINE_MS: "250" }));
+  const id = await c.join("Claude");
+  await c.call("/api/session/target", { id, target: main });
+  const result = await c.call("/api/session/end", { id, tabs: [main] });
+  assert.deepEqual(result, { status: 200, ok: true, verified: false });
+  const health = await c.call("/api/health");
+  assert.equal(health.sessions, 0);
+  assert.equal(health.closingSessions, 0);
+  assert.equal(health.cleanupIncidents, 1);
+});
+
+test("websockify filters RFB input while locked and forwards it in control mode", async (t) => {
+  const received = [];
+  const serverMessages = [];
+  let vncSocket = null;
+  let stage = 0;
+  const bytes = () => Buffer.concat(received);
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 300; i += 1) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+  const vncServer = net.createServer((sock) => {
+    vncSocket = sock;
+    sock.on("error", () => {});
+    sock.write("RFB 003.008\n", "latin1");
+    sock.on("data", (chunk) => {
+      received.push(chunk);
+      const all = bytes();
+      if (stage === 0 && all.length >= 12) {
+        stage = 1;
+        sock.write(Buffer.from([1, 1]));
+      } else if (stage === 1 && all.length >= 13) {
+        stage = 2;
+        sock.write(Buffer.from([0, 0, 0, 0]));
+      } else if (stage === 2 && all.length >= 14) {
+        stage = 3;
+      }
+    });
+  });
+  await new Promise((resolve) => vncServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => { vncSocket?.destroy(); vncServer.close(); });
+  const vncPort = vncServer.address().port;
+  const viewer = api(await start(16301, { VNC_PORT: String(vncPort) }));
+  const ws = new WebSocket("ws://127.0.0.1:16301/websockify", "binary");
+  t.after(() => ws.terminate());
+  ws.on("error", () => {});
+  ws.on("message", (data) => serverMessages.push(Buffer.from(data)));
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  await waitFor(() => serverMessages.length >= 1, "server greeting");
+  ws.send(Buffer.from("RFB 003.008\n", "latin1"));
+  await waitFor(() => bytes().length >= 12, "client version");
+  await waitFor(() => serverMessages.length >= 2, "security types");
+  ws.send(Buffer.from([1]));
+  await waitFor(() => bytes().length >= 13, "security choice");
+  await waitFor(() => serverMessages.length >= 3, "security result");
+  ws.send(Buffer.from([1]));
+  await waitFor(() => bytes().length >= 14 && stage === 3, "client init");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const pointer = Buffer.from([5, 1, 0, 10, 0, 20]);
+  const key = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0x61]);
+  ws.send(pointer);
+  ws.send(key);
+  let health;
+  for (let i = 0; i < 100; i += 1) {
+    health = await viewer.call("/api/health");
+    if (health.blockedInputCount === 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(health.blockedInputCount, 2);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(bytes().length, 14, "locked input never reaches the VNC server");
+  assert.equal((await viewer.call("/api/health")).blockedInputCount, 2);
+
+  await viewer.call("/api/mode", { mode: "control" });
+  ws.send(pointer);
+  await waitFor(() => bytes().length >= 14 + pointer.length, "unlocked pointer");
+  assert.deepEqual(bytes().subarray(14), pointer);
+  assert.equal((await viewer.call("/api/health")).blockedInputCount, 2);
+});
+
+test("control leases and revoke rotate the token and lock the gate", async () => {
+  const viewer = api(await start(16311));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, true);
+  assert.ok(gate.leaseToken.length > 20);
+  const leased = await viewer.call("/api/control/lease", { sessionId: id });
+  assert.deepEqual(leased, { status: 200, ok: true, leaseToken: gate.leaseToken, ownerSessionId: id, locked: false });
+
+  const revoke = await viewer.call("/api/control/revoke", { reason: "physical input" });
+  assert.equal(revoke.status, 200);
+  assert.equal(revoke.ok, true);
+  assert.notEqual(revoke.leaseToken, leased.leaseToken);
+  const afterRevoke = await viewer.view();
+  assert.equal(afterRevoke.mode, "control");
+  assert.equal(afterRevoke.activity[0].text, "Revoked control: physical input");
+  assert.deepEqual(await viewer.call("/api/control/lease", { sessionId: id }), { status: 409, ok: false, locked: true });
+
+  let settled = false;
+  const heldGate = viewer.call(`/api/gate?session=${id}`).then((res) => { settled = true; return res; });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(settled, false);
+  await viewer.call("/api/mode", { mode: "auto" });
+  const released = await heldGate;
+  assert.equal(released.go, true);
+  assert.equal(released.leaseToken, revoke.leaseToken);
+
+  const again = await viewer.call("/api/control/revoke", {});
+  assert.notEqual(again.leaseToken, revoke.leaseToken);
+  assert.equal((await viewer.view()).activity[0].text, "Took control");
+});
+
+test("desktop window focus is reported in viewer state and SSE events", async () => {
+  const viewer = api(await start(16321));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/activity", { session: id, text: "Working" });
+  await viewer.call("/api/follow", { id });
+  const response = await viewer.call("/api/session/focus", {
+    sessionId: id,
+    windowId: "0x2",
+    title: "  Gmail\n Inbox ",
+    wmClass: "Brave-browser",
+    pid: 1234,
+  });
+  assert.equal(response.status, 200);
+  const expected = { id: "0x2", title: "Gmail Inbox", wmClass: "Brave-browser", pid: 1234 };
+  const current = await viewer.view();
+  assert.deepEqual(current.activeWindow, expected);
+  assert.deepEqual(current.sessions.find((s) => s.id === id).activeWindow, expected);
+});
+
+test("panic stops the agent, locks the gate and SSE/health expose panic state", async () => {
+  const viewer = api(await start(16331, { HOST_MODE: "1" }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, true);
+  const before = await viewer.view();
+  assert.equal(before.hostMode, true);
+  assert.equal(before.humanActive, false);
+  assert.equal(before.panicActive, false);
+  assert.equal(before.strictness, "strict");
+  const healthBefore = await viewer.call("/api/health");
+  assert.equal(healthBefore.status, 200);
+  assert.equal(healthBefore.hostMode, true);
+  assert.equal(healthBefore.humanActive, false);
+  assert.equal(healthBefore.panicActive, false);
+  assert.equal(healthBefore.strictness, "strict");
+
+  const panicked = await viewer.call("/api/panic", { reason: "Stop button" });
+  assert.equal(panicked.status, 200);
+  assert.equal(panicked.ok, true);
+  assert.equal(panicked.mode, "watch");
+  assert.equal(panicked.panicActive, true);
+  assert.equal(panicked.reason, "Stop button");
+
+  const view = await viewer.view();
+  assert.equal(view.mode, "watch");
+  assert.equal(view.panicActive, true);
+  assert.equal(view.panicReason, "Stop button");
+  assert.equal(view.activity[0].text, "Pressed Stop: Stop button");
+  assert.equal(view.activity[0].panic, true);
+  const health = await viewer.call("/api/health");
+  assert.equal(health.panicActive, true);
+  assert.equal(health.panicReason, "Stop button");
+
+  const pausedGate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(pausedGate.go, false);
+  assert.equal(pausedGate.panicActive, true);
+  assert.equal(pausedGate.panicReason, "Stop button");
+  assert.notEqual(pausedGate.leaseToken, gate.leaseToken);
+
+  const resumed = await viewer.call("/api/human-active", { active: false });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.panicActive, false);
+  const after = await viewer.view();
+  assert.equal(after.panicActive, false);
+  assert.equal(after.humanActive, false);
+  assert.equal((await viewer.call(`/api/gate?session=${id}`)).go, true);
+  await viewer.call("/api/session/end", { id });
+});
+
+test("human-active locks the gate, rotates the lease and clears on hand back or explicit control", async () => {
+  const viewer = api(await start(16332, { HOST_MODE: "1" }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  const lease = await viewer.call("/api/control/lease", { sessionId: id });
+  assert.equal(lease.ok, true);
+
+  const took = await viewer.call("/api/human-active", { active: true, reason: "physical mouse" });
+  assert.equal(took.status, 200);
+  assert.equal(took.ok, true);
+  assert.equal(took.humanActive, true);
+  assert.equal(took.humanReason, "physical mouse");
+  const view = await viewer.view();
+  assert.equal(view.humanActive, true);
+  assert.equal(view.humanReason, "physical mouse");
+  assert.equal(view.hostState, "human_active");
+  const health = await viewer.call("/api/health");
+  assert.equal(health.humanActive, true);
+  assert.equal(health.humanReason, "physical mouse");
+
+  const gate = await viewer.call(`/api/gate?session=${id}`);
+  assert.equal(gate.go, false);
+  assert.equal(gate.locked, true);
+  assert.equal(gate.humanActive, true);
+  assert.equal(gate.humanReason, "physical mouse");
+  assert.notEqual(gate.leaseToken, lease.leaseToken);
+
+  const resumed = await viewer.call("/api/human-active", { active: false });
+  assert.equal(resumed.humanActive, false);
+  assert.equal((await viewer.view()).humanActive, false);
+  assert.equal((await viewer.call(`/api/gate?session=${id}`)).go, true);
+
+  await viewer.call("/api/human-active", { active: true, reason: "typing" });
+  assert.equal((await viewer.view()).humanActive, true);
+  await viewer.call("/api/mode", { mode: "auto" });
+  assert.equal((await viewer.view()).humanActive, false);
+
+  await viewer.call("/api/human-active", { active: true, reason: "dragging" });
+  assert.equal((await viewer.call("/api/control/lease", { sessionId: id })).ok, true);
+  assert.equal((await viewer.view()).humanActive, false);
+  await viewer.call("/api/session/end", { id });
+});
+
+test("host-stream relays frames only when host mode is enabled", async (t) => {
+  await start(16333, { HOST_MODE: "1" });
+  const open = (url) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.once("open", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  const a = await open("ws://127.0.0.1:16333/host-stream");
+  const b = await open("ws://127.0.0.1:16333/host-stream");
+  t.after(() => { a.terminate(); b.terminate(); });
+  const got = [];
+  b.on("message", (data) => got.push(String(data)));
+  const frame = JSON.stringify({ type: "host.frame", seq: 1, width: 640, height: 480 });
+  a.send(frame);
+  for (let i = 0; i < 100 && !got.length; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(JSON.parse(got[0]), { type: "host.frame", seq: 1, width: 640, height: 480 });
+
+  await start(16334);
+  const refused = await new Promise((resolve) => {
+    const ws = new WebSocket("ws://127.0.0.1:16334/host-stream");
+    ws.once("open", () => { ws.terminate(); resolve("open"); });
+    ws.once("error", () => resolve("error"));
+    ws.once("close", () => resolve("closed"));
+  });
+  assert.notEqual(refused, "open");
+});
+
+test("resuming after Stop clears the desktop driver's panic lock before unlocking the lease", async (t) => {
+  const net = await import("node:net");
+  const os = await import("node:os");
+  const fsp = await import("node:fs/promises");
+  const pathMod = await import("node:path");
+  const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "ra-drv-"));
+  const sock = pathMod.join(dir, "desktop.sock");
+  const calls = [];
+  let panicLocked = false;
+  const fake = net.createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf("\n")) !== -1) {
+        const msg = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        calls.push({ method: msg.method, params: msg.params });
+        let reply = { jsonrpc: "2.0", id: msg.id, result: { ok: true } };
+        if (msg.method === "panic") panicLocked = true;
+        if (msg.method === "clear_human_active" && msg.params?.clearPanic) panicLocked = false;
+        if (msg.method === "lease_set" && msg.params?.locked === false && panicLocked) {
+          reply = { jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "control_locked", data: { code: "control_locked" } } };
+        }
+        conn.write(`${JSON.stringify(reply)}\n`);
+      }
+    });
+  });
+  await new Promise((r) => fake.listen(sock, r));
+  t.after(async () => { fake.close(); await fsp.rm(dir, { recursive: true, force: true }); });
+
+  const viewer = api(await start(16339, { RIDEALONG_DESKTOP_SOCK: sock }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  await viewer.call("/api/panic", { reason: "Stop button" });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(panicLocked, true);
+
+  await viewer.call("/api/mode", { mode: "auto" });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(panicLocked, false, "driver panic lock must be cleared on resume");
+  const methods = calls.map((c) => c.method);
+  const clearAt = methods.lastIndexOf("clear_human_active");
+  const unlockAt = calls.findLastIndex((c) => c.method === "lease_set" && c.params?.locked === false);
+  assert.ok(clearAt !== -1, `expected clear_human_active, got ${methods.join(",")}`);
+  assert.ok(unlockAt > clearAt, "lease unlock must follow the panic clear");
+  await viewer.call("/api/session/end", { id });
 });

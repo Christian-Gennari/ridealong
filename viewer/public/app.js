@@ -319,6 +319,535 @@ $("rule-form").addEventListener("submit", (e) => {
   $("rule-host").value = "";
 });
 
+// Skills, routines and memory management.
+const apiGet = async (pathname) => {
+  const res = await fetch(pathname, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+};
+const apiPut = (pathname, body) => fetch(pathname, {
+  method: "PUT",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body ?? {}),
+});
+const apiDelete = (pathname) => fetch(pathname, { method: "DELETE" });
+const skillData = { skills: [], routines: [], notes: [] };
+let editingSkill = null;
+
+const setSkillsStatus = (text) => { $("skills-status").textContent = text || ""; };
+const emptyRow = (text) => el("li", "empty-row", text);
+
+const resetSkillForm = () => {
+  editingSkill = null;
+  $("skill-id").value = "";
+  $("skill-name").value = "";
+  $("skill-content").value = "";
+  $("skill-save").textContent = "Save skill";
+  $("skill-cancel").hidden = true;
+};
+
+const renderSkills = () => {
+  const list = $("skills-list");
+  if (!skillData.skills.length) {
+    list.replaceChildren(emptyRow("No saved skills yet."));
+    return;
+  }
+  list.replaceChildren(...skillData.skills.map((skill) => {
+    const copy = el("div", "item-copy",
+      el("span", "item-title", skill.name || skill.id),
+      el("span", "item-sub", `${skill.id} · ${skill.mode || "container"} · ${skill.strictness || "standard"}`));
+    const actions = el("div", "item-actions");
+    const edit = el("button", "link", "Edit");
+    edit.type = "button";
+    edit.setAttribute("aria-label", `Edit ${skill.id}`);
+    edit.addEventListener("click", async () => {
+      try {
+        const data = await apiGet(`/api/skills/${encodeURIComponent(skill.id)}`);
+        if (!data.skill) return;
+        editingSkill = { id: data.skill.id, version: data.skill.version };
+        $("skill-id").value = data.skill.id;
+        $("skill-name").value = data.skill.name || "";
+        $("skill-content").value = data.skill.raw || "";
+        $("skill-save").textContent = "Update skill";
+        $("skill-cancel").hidden = false;
+        setSkillsStatus("");
+        $("skill-content").focus();
+      } catch {
+        setSkillsStatus("Couldn't load that skill.");
+      }
+    });
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete ${skill.id}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/skills/${encodeURIComponent(skill.id)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (editingSkill?.id === skill.id) resetSkillForm();
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that skill.");
+      }
+    });
+    actions.append(edit, remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const renderRoutines = () => {
+  const list = $("routines-list");
+  if (!skillData.routines.length) {
+    list.replaceChildren(emptyRow("No routines scheduled."));
+    return;
+  }
+  list.replaceChildren(...skillData.routines.map((routine) => {
+    const copy = el("div", "item-copy",
+      el("span", "item-title", routine.name || routine.id),
+      el("span", "item-sub", `${routine.schedule} · ${routine.mode || "container"} · ${routine.strictness || "standard"}${routine.enabled === false ? " · paused" : ""}`));
+    const actions = el("div", "item-actions");
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete routine ${routine.id}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/routines/${encodeURIComponent(routine.id)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that routine.");
+      }
+    });
+    actions.append(remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const renderMemory = () => {
+  const list = $("memory-list");
+  if (!skillData.notes.length) {
+    list.replaceChildren(emptyRow("No memory notes yet."));
+    return;
+  }
+  list.replaceChildren(...skillData.notes.map((note) => {
+    const preview = el("pre", "note-preview");
+    preview.hidden = true;
+    const copy = el("div", "item-copy",
+      el("span", "item-title", note.title || note.key),
+      el("span", "item-sub", `${note.key} · ${note.size ?? 0} bytes`));
+    copy.append(preview);
+    const actions = el("div", "item-actions");
+    const viewButton = el("button", "link", "View");
+    viewButton.type = "button";
+    viewButton.setAttribute("aria-label", `View memory note ${note.key}`);
+    viewButton.addEventListener("click", async () => {
+      if (!preview.hidden) {
+        preview.hidden = true;
+        viewButton.textContent = "View";
+        return;
+      }
+      try {
+        const data = await apiGet(`/api/memory/${encodeURIComponent(note.key)}`);
+        if (!data.note) return;
+        preview.textContent = data.note.content;
+        preview.hidden = false;
+        viewButton.textContent = "Hide";
+      } catch {
+        setSkillsStatus("Couldn't read that memory note.");
+      }
+    });
+    const remove = el("button", "link", "Delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete memory note ${note.key}`);
+    remove.addEventListener("click", async () => {
+      try {
+        const res = await apiDelete(`/api/memory/${encodeURIComponent(note.key)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await refreshSkillsPanel();
+      } catch {
+        setSkillsStatus("Couldn't delete that memory note.");
+      }
+    });
+    actions.append(viewButton, remove);
+    return el("li", "item-row", copy, actions);
+  }));
+};
+
+const refreshSkillsPanel = async () => {
+  try {
+    const [skills, routines, memory] = await Promise.all([
+      apiGet("/api/skills"),
+      apiGet("/api/routines"),
+      apiGet("/api/memory"),
+    ]);
+    skillData.skills = Array.isArray(skills.skills) ? skills.skills : [];
+    skillData.routines = Array.isArray(routines.routines) ? routines.routines : [];
+    skillData.notes = Array.isArray(memory.notes) ? memory.notes : [];
+    renderSkills();
+    renderRoutines();
+    renderMemory();
+  } catch {
+    setSkillsStatus("Skills storage is unavailable.");
+  }
+};
+
+$("skill-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = $("skill-id").value.trim();
+  const name = $("skill-name").value.trim();
+  let content = $("skill-content").value;
+  if (!id) {
+    setSkillsStatus("Add a skill id first.");
+    return;
+  }
+  if (!content.trim() && name) content = `# ${name}\n\n`;
+  if (!content.trim()) {
+    setSkillsStatus("Add Markdown content or a name first.");
+    return;
+  }
+  const body = { content };
+  if (editingSkill && editingSkill.id === id && editingSkill.version) {
+    body.expectedVersion = editingSkill.version;
+  }
+  try {
+    const res = await apiPut(`/api/skills/${encodeURIComponent(id)}`, body);
+    if (res.status === 409) {
+      setSkillsStatus("This skill changed elsewhere. Load it again and retry.");
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setSkillsStatus(data.message || data.error || "Couldn't save that skill.");
+      return;
+    }
+    resetSkillForm();
+    setSkillsStatus("");
+    await refreshSkillsPanel();
+  } catch {
+    setSkillsStatus("Couldn't save that skill.");
+  }
+});
+$("skill-cancel").addEventListener("click", () => { resetSkillForm(); setSkillsStatus(""); });
+
+const STRICTNESS_HINTS = {
+  off: "No approval pauses. Site rules, Control mode, Tutoring and Stop still apply.",
+  standard: "Pauses purchases, payments, destructive commands, security settings and host escalation.",
+  careful: "Also pauses external sends, file deletes, package installs and privileged commands.",
+  strict: "Pauses every consequential action, broad app launches and all host-mode mutations.",
+};
+const renderStrictness = () => {
+  const current = view?.strictness ?? "off";
+  document.querySelectorAll("[data-strictness]").forEach((b) => {
+    b.setAttribute("aria-checked", String(b.dataset.strictness === current));
+  });
+  $("strictness-hint").textContent = STRICTNESS_HINTS[current] ?? "";
+};
+document.querySelectorAll("[data-strictness]").forEach((b) => {
+  b.addEventListener("click", () => {
+    post("/api/strictness", { strictness: b.dataset.strictness }).catch(() => {});
+  });
+});
+
+const actionClassLabel = (value) => String(value ?? "").replace(/_/g, " ");
+const renderNeedsYou = () => {
+  const items = view?.needsYou ?? [];
+  $("needs-you-panel").hidden = items.length === 0;
+  if (!items.length) {
+    $("needs-you-list").replaceChildren();
+    return;
+  }
+  $("needs-you-list").replaceChildren(...items.map((item) => {
+    const card = el("li", "needs-you-card");
+    card.append(el("div", "needs-you-head",
+      orbFor(item.sessionLabel || "Agent"),
+      el("span", "needs-you-who", item.sessionLabel || "Agent")));
+    const meta = el("div", "needs-you-app");
+    meta.append(el("b", "", item.app || (item.kind === "handover" || item.kind === "ask" ? "Handover" : "Desktop")));
+    if (item.actionClass) meta.append(el("span", "badge action-class", actionClassLabel(item.actionClass)));
+    card.append(meta);
+    if (item.reason) card.append(el("p", "", item.reason));
+    const answer = (decision) => post("/api/turn/answer", { id: item.id, decision }).catch(() => {});
+    const actions = el("div", "needs-you-actions");
+    const allow = el("button", "primary", "Allow");
+    allow.type = "button";
+    allow.addEventListener("click", () => answer("allow"));
+    const allowSession = el("button", "ghost", "Allow for session");
+    allowSession.type = "button";
+    allowSession.addEventListener("click", () => answer("allow_session"));
+    const block = el("button", "ghost", "Block");
+    block.type = "button";
+    block.addEventListener("click", () => answer("block"));
+    actions.append(allow, allowSession, block);
+    card.append(actions);
+    return card;
+  }));
+};
+
+const renderTutoring = () => {
+  const followed = view?.sessions?.find((x) => x.followed);
+  const active = Boolean(view?.tutoring ?? followed?.tutoring);
+  const badge = $("tutoring-badge");
+  badge.hidden = !active;
+  const caption = view?.tutoringCaption ?? followed?.tutoringCaption ?? "";
+  badge.title = caption ? `Tutoring mode: ${caption}` : "Tutoring mode";
+};
+
+ // Voice status, push-to-talk state, recording indicator and live captions.
+let voiceState = {
+  active: false,
+  provider: "local",
+  inputMode: "push_to_talk",
+  capturing: false,
+  speaking: false,
+  cloudConsent: false,
+  caption: "",
+};
+const currentVoice = () => ({ ...voiceState, ...(view?.voice ?? {}) });
+const renderVoice = () => {
+  const indicator = $("voice-indicator");
+  const button = $("voice-btn");
+  const captions = $("live-captions");
+  if (!view) {
+    indicator.hidden = true;
+    captions.hidden = true;
+    button.setAttribute("aria-pressed", "false");
+    return;
+  }
+  const voice = currentVoice();
+  const streaming = Boolean(voice.active || voice.capturing || voice.speaking);
+  indicator.hidden = !streaming;
+  indicator.textContent = voice.capturing ? "Recording" : voice.speaking ? "Speaking" : voice.active ? "Voice on" : "";
+  indicator.dataset.active = String(Boolean(voice.capturing || voice.speaking));
+  indicator.dataset.state = voice.capturing ? "capturing" : voice.speaking ? "speaking" : voice.active ? "active" : "idle";
+  if (streaming) {
+    indicator.title = voice.provider && voice.provider !== "local"
+      ? `Voice provider: ${voice.provider}${voice.cloudConsent ? " (cloud consent on)" : ""}`
+      : "On-device voice";
+  }
+  button.setAttribute("aria-pressed", String(Boolean(voice.capturing)));
+  button.title = voice.capturing ? "Release to stop talking" : "Push to talk";
+  const caption = String(voice.caption ?? "").trim();
+  captions.hidden = !caption;
+  captions.textContent = caption;
+};
+const updateVoice = (patch) => {
+  voiceState = { ...currentVoice(), ...patch };
+  renderVoice();
+  return post("/api/voice", patch).catch(() => {});
+};
+const startTalking = () => {
+  if (currentVoice().capturing) return;
+  updateVoice({ active: true, capturing: true, speaking: false, inputMode: "push_to_talk" });
+};
+const stopTalking = () => {
+  if (!currentVoice().capturing) return;
+  updateVoice({ capturing: false, speaking: false });
+};
+$("voice-btn").addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  startTalking();
+});
+window.addEventListener("pointerup", stopTalking);
+window.addEventListener("pointercancel", stopTalking);
+$("voice-btn").addEventListener("keydown", (e) => {
+  if (e.code !== "Space" && e.code !== "Enter") return;
+  e.preventDefault();
+  startTalking();
+});
+$("voice-btn").addEventListener("keyup", (e) => {
+  if (e.code !== "Space" && e.code !== "Enter") return;
+  e.preventDefault();
+  stopTalking();
+});
+$("voice-btn").addEventListener("click", (e) => {
+  if (e.detail !== 0) return;
+  if (currentVoice().capturing) stopTalking();
+  else startTalking();
+});
+
+$("steer-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("steer-input");
+  const text = input.value.trim();
+  if (!text) return;
+  try {
+    const res = await post("/api/steer", { text });
+    if (res.ok) input.value = "";
+  } catch { /* the next submit can try again */ }
+});
+
+// Optional host-mode frame stream: draw frames onto its own canvas and ack each
+// one so the server can keep latest-frame-wins backpressure accurate. Container
+// mode keeps noVNC and never connects here.
+const FRAME_MAGIC = 0x52414631;
+const FRAME_HEADER_BYTES = 24;
+let hostStream = null;
+let hostStreamRetry = null;
+let hostFrameSeen = false;
+const setStreamLatency = (latencyMs) => {
+  const indicator = $("stream-latency");
+  if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+    indicator.textContent = `${Math.round(latencyMs)} ms`;
+    indicator.hidden = false;
+  } else {
+    indicator.textContent = "";
+    indicator.hidden = true;
+  }
+};
+const sendFrameAck = (ws, seq, latencyMs) => {
+  if (!Number.isFinite(Number(seq)) || ws.readyState !== 1) return;
+  try {
+    ws.send(JSON.stringify({
+      type: "frame.ack",
+      seq: Number(seq),
+      receivedAtMs: Date.now(),
+      ...(Number.isFinite(latencyMs) ? { latencyMs: Math.max(0, Math.round(latencyMs)) } : {}),
+    }));
+  } catch { /* socket closing */ }
+};
+const finishHostFrame = (ws, seq, timestampMs, startedAt) => {
+  const latency = Number.isFinite(timestampMs) && timestampMs > 0
+    ? Math.max(0, Date.now() - timestampMs)
+    : Math.max(0, Date.now() - startedAt);
+  setStreamLatency(latency);
+  sendFrameAck(ws, seq, latency);
+};
+const drawHostBitmap = (canvas, ctx, source, width, height) => {
+  if (width && height) {
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+  } else {
+    if (canvas.width !== source.width) canvas.width = source.width;
+    if (canvas.height !== source.height) canvas.height = source.height;
+  }
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  if (!hostFrameSeen) {
+    hostFrameSeen = true;
+    canvas.hidden = false;
+  }
+};
+const handleHostFrame = (ws, data) => {
+  const startedAt = Date.now();
+  let seq = null;
+  let timestampMs = null;
+  let width = 0;
+  let height = 0;
+  let payloadBytes = null;
+  let json = null;
+  if (data instanceof ArrayBuffer) {
+    if (data.byteLength < FRAME_HEADER_BYTES) return;
+    const header = new DataView(data);
+    if (header.getUint32(0) !== FRAME_MAGIC) return;
+    const kind = header.getUint8(4);
+    if (kind === 3) return;
+    width = header.getUint16(6);
+    height = header.getUint16(8);
+    seq = header.getUint32(12);
+    const stamp = Number(header.getBigUint64(16));
+    timestampMs = Number.isFinite(stamp) && stamp > 0 ? stamp : null;
+    payloadBytes = new Uint8Array(data, FRAME_HEADER_BYTES);
+    if (payloadBytes.length && payloadBytes[0] === 0x7b) {
+      try { json = JSON.parse(new TextDecoder().decode(payloadBytes)); } catch { /* raw image bytes */ }
+    }
+  } else if (typeof data === "string") {
+    try {
+      json = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (json?.type === "frame.ack") return;
+    seq = Number(json?.seq);
+    timestampMs = Number(json?.timestampMs);
+    if (!Number.isFinite(timestampMs) || timestampMs <= 0) timestampMs = null;
+    width = Number(json?.width) || 0;
+    height = Number(json?.height) || 0;
+  } else {
+    return;
+  }
+  if (!Number.isFinite(Number(seq))) return;
+  const canvas = $("host-canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return finishHostFrame(ws, seq, timestampMs, startedAt);
+  const drawSource = (image, sourceWidth, sourceHeight) => {
+    drawHostBitmap(canvas, ctx, image, width || sourceWidth, height || sourceHeight);
+    finishHostFrame(ws, seq, timestampMs, startedAt);
+  };
+  let imageBytes = payloadBytes && !json ? payloadBytes : null;
+  if (json?.fullFrame) {
+    const source = typeof json.fullFrame === "string"
+      ? (json.fullFrame.startsWith("data:") ? json.fullFrame : `data:image/jpeg;base64,${json.fullFrame}`)
+      : "";
+    if (source) {
+      const img = new Image();
+      img.onload = () => drawSource(img, img.width, img.height);
+      img.onerror = () => finishHostFrame(ws, seq, timestampMs, startedAt);
+      img.src = source;
+      return;
+    }
+  }
+  if (imageBytes && imageBytes.length) {
+    const type = imageBytes[0] === 0x89 ? "image/png" : imageBytes[0] === 0xff && imageBytes[1] === 0xd8 ? "image/jpeg" : "image/webp";
+    const blob = new Blob([imageBytes], { type });
+    if (typeof createImageBitmap === "function") {
+      createImageBitmap(blob)
+        .then((bitmap) => {
+          drawSource(bitmap, bitmap.width, bitmap.height);
+          bitmap.close?.();
+        })
+        .catch(() => finishHostFrame(ws, seq, timestampMs, startedAt));
+    } else {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { drawSource(img, img.width, img.height); URL.revokeObjectURL(url); };
+      img.onerror = () => { URL.revokeObjectURL(url); finishHostFrame(ws, seq, timestampMs, startedAt); };
+      img.src = url;
+    }
+    return;
+  }
+  // Metadata-only frame: ack after processing so the host advances backpressure.
+  finishHostFrame(ws, seq, timestampMs, startedAt);
+};
+const ensureHostStream = () => {
+  if (hostStream || typeof WebSocket === "undefined") return;
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  let ws;
+  try {
+    ws = new WebSocket(`${scheme}://${location.host}/host-stream`);
+  } catch {
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  hostStream = ws;
+  ws.onmessage = (event) => {
+    try { handleHostFrame(ws, event.data); } catch { /* ignore malformed frames */ }
+  };
+  ws.onerror = () => { try { ws.close(); } catch { /* already closed */ } };
+  ws.onclose = () => {
+    if (hostStream === ws) hostStream = null;
+    if (view?.hostMode) {
+      clearTimeout(hostStreamRetry);
+      hostStreamRetry = setTimeout(ensureHostStream, 1500);
+    }
+  };
+};
+
+const showControlBar = (open) => { $("control-bar").hidden = !open; };
+const toggleControlBar = () => showControlBar($("control-bar").hidden);
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    toggleControlBar();
+  }
+});
+$("control-takeover").addEventListener("click", () => {
+  post("/api/mode", { mode: "control" }).catch(() => {});
+});
+$("control-handback").addEventListener("click", () => {
+  post("/api/mode", { mode: "auto" }).catch(() => {});
+});
+$("control-stop").addEventListener("click", () => {
+  post("/api/panic", { reason: "Stop button" }).catch(() => {});
+});
+
 const renderTurnClock = () => {
   const turn = view?.turn;
   if (!turn) return;
@@ -474,11 +1003,29 @@ const renderTakeover = (working, turn) => {
   } else if (!poked) $("takeover").hidden = true;
 };
 
+const renderHumanBanner = () => {
+  const paused = Boolean(view?.humanActive || view?.panicActive);
+  $("human-banner").hidden = !paused;
+  if (!paused) return;
+  const panic = Boolean(view.panicActive);
+  $("human-title").textContent = panic ? "Agent paused" : "Human active";
+  const reason = panic
+    ? (view.panicReason || "The agent was stopped. Hand back when you are ready.")
+    : (view.humanReason || "The human took over. The agent waits until you hand back.");
+  $("human-reason").textContent = reason;
+  $("human-banner").dataset.kind = panic ? "panic" : "human";
+};
+
 const render = () => {
   if (!view) {
     $("who").textContent = "Reconnecting";
     $("who-note").textContent = "";
     $("what").replaceChildren();
+    $("human-banner").hidden = true;
+    $("panic-btn").hidden = true;
+    $("needs-you-panel").hidden = true;
+    $("tutoring-badge").hidden = true;
+    renderVoice();
     return;
   }
   const { mode, turn, agent } = view;
@@ -501,11 +1048,15 @@ const render = () => {
   const orb = $("avatar");
   orb.className = `orb${turn ? " turn" : working ? " live" : ""}`;
   orb.dataset.agent = mode === "control" && !turn ? "you" : base(turn ? turn.agent : working ? agent.name : "");
+  const activeWindowTitle = view.sessions?.find((x) => x.followed)?.activeWindow?.title?.trim() ?? "";
   if (turn) say("Your turn");
-  else if (mode === "control") say("You're driving", "", view.sessions?.length ? "Agents wait until you release control" : "");
+  else if (mode === "control") say("You're driving", activeWindowTitle, view.sessions?.length ? "Agents wait until you release control" : "");
   else if (view.elsewhere) say("Your tab", "idle", lastLine());
   else if (working) say(agent.name, "", phrase(agent.text));
-  else say("Standing by", "", lastLine());
+  else say("Standing by", activeWindowTitle, lastLine());
+  const paused = Boolean(view.humanActive || view.panicActive);
+  $("panic-btn").hidden = !(view.hostMode || working || paused);
+  renderHumanBanner();
   renderTakeover(working, turn);
   renderTurn();
   announce();
@@ -520,6 +1071,21 @@ const render = () => {
   $("stale").textContent = view.staleDays ? `· Brave is ${view.staleDays} days old. Run ridealong update` : "";
   renderActivity();
   renderRules();
+  renderStrictness();
+  renderNeedsYou();
+  renderTutoring();
+  renderVoice();
+  if (view.hostMode) {
+    ensureHostStream();
+  } else {
+    $("host-canvas").hidden = true;
+    hostFrameSeen = false;
+    if (hostStream) {
+      const old = hostStream;
+      hostStream = null;
+      try { old.close(); } catch { /* already closed */ }
+    }
+  }
   if (!turn) document.title = "Ridealong";
 };
 
@@ -571,6 +1137,7 @@ const showPanel = (open) => {
   save();
   $("panel").hidden = !open;
   $("toggle-panel").setAttribute("aria-expanded", String(open));
+  if (open && settings.tab === "skills") refreshSkillsPanel();
 };
 const showTab = (tab) => {
   settings.tab = tab;
@@ -580,6 +1147,8 @@ const showTab = (tab) => {
   });
   $("pane-activity").hidden = tab !== "activity";
   $("pane-settings").hidden = tab !== "settings";
+  $("pane-skills").hidden = tab !== "skills";
+  if (tab === "skills") refreshSkillsPanel();
 };
 
 bind("fit", "fit", applyDisplay);
@@ -614,6 +1183,20 @@ const answerTurn = (blocked) => {
 };
 $("done").addEventListener("click", () => answerTurn(false));
 $("turn-block").addEventListener("click", () => answerTurn(true));
+$("panic-btn").addEventListener("click", async () => {
+  if ($("panic-btn").disabled) return;
+  $("panic-btn").disabled = true;
+  try { await post("/api/panic", { reason: "Stop button" }); }
+  catch { /* the next state update will restore the control */ }
+  finally { $("panic-btn").disabled = false; }
+});
+$("resume-btn").addEventListener("click", async () => {
+  if ($("resume-btn").disabled) return;
+  $("resume-btn").disabled = true;
+  try { await post("/api/human-active", { active: false, reason: "handed back" }); }
+  catch { /* the next state update will restore the control */ }
+  finally { $("resume-btn").disabled = false; }
+});
 
 // A click on a locked screen would otherwise do nothing and explain nothing.
 let takeoverTimer;

@@ -1,0 +1,8 @@
+{
+  "uuid": "ridealong-overlay@ridealong.local",
+  "name": "RideAlong Overlay",
+  "description": "Optional click-through annotation overlay and control bar for RideAlong on GNOME Wayland.",
+  "shell-version": ["45", "46", "47"],
+  "url": "https://github.com/Christian-Gennari/ridealong",
+  "version": 1
+}

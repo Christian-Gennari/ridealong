@@ -57,9 +57,9 @@ const edit = (file, change) => {
 };
 
 // command + prefix is how an MCP client starts `ridealong` (see mcpCommand in main.mjs).
-export const connect = ({ home, url, command, prefix, instructions, log = console.log, remove = false }) => {
+export const connect = ({ home, url, command, prefix, instructions, log = console.log, remove = false, host = false }) => {
   const has = (name) => Boolean(which(name));
-  const agent = (name) => [...prefix, "mcp", "--agent", name];
+  const agent = (name) => host ? [...prefix, "mcp", "--mode", "host", "--agent", name] : [...prefix, "mcp", "--agent", name];
   const claudeMd = path.join(home, ".claude", "CLAUDE.md");
   const hermes = path.join(home, ".hermes", "config.yaml");
 

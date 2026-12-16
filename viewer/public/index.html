@@ -28,6 +28,8 @@
         <span class="who"><span id="who">Connecting</span><span class="who-note" id="who-note"></span></span>
         <span class="what" id="what"></span>
       </div>
+      <span class="badge tutoring-badge" id="tutoring-badge" title="Tutoring mode" hidden>Tutoring</span>
+      <span class="badge voice-indicator" id="voice-indicator" role="status" aria-live="polite" hidden></span>
     </div>
     <div class="picker" id="picker" hidden>
       <button class="picker-button" id="picker-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="picker-list">
@@ -43,6 +45,13 @@
         <button role="radio" data-mode="watch" title="Always locked. Just watch."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Watch</button>
         <button role="radio" data-mode="control" title="You use the browser. Agents wait until you release it."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 8-6 2-2 6z"/></svg>Control</button>
       </div>
+      <button class="icon voice" id="voice-btn" type="button" title="Push to talk" aria-label="Push to talk" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
+      <button class="panic" id="panic-btn" title="Stop the agent" aria-label="Stop the agent" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        <span>Stop</span>
+      </button>
       <button class="icon" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">
         <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
       </button>
@@ -72,9 +81,24 @@
     </div>
   </div>
 
+  <div class="human-banner" id="human-banner" role="status" aria-live="polite" hidden>
+    <span class="human-dot" aria-hidden="true"></span>
+    <div class="human-copy">
+      <strong id="human-title">Paused</strong>
+      <span id="human-reason"></span>
+    </div>
+    <button class="ghost" id="resume-btn">Hand back</button>
+  </div>
+
   <div class="workspace">
     <main>
       <div id="screen"></div>
+      <canvas id="host-canvas" aria-label="Live desktop stream" hidden></canvas>
+      <div class="live-captions" id="live-captions" role="status" aria-live="polite" hidden></div>
+      <section class="needs-you" id="needs-you-panel" aria-label="Needs you" hidden>
+        <h2 class="needs-you-title">Needs you</h2>
+        <ul id="needs-you-list"></ul>
+      </section>
       <div class="notice" id="notice">Connecting</div>
       <form class="typer" id="typer">
         <input id="typer-text" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type into the browser" aria-label="Type into the browser">
@@ -83,12 +107,17 @@
       </form>
       <div class="takeover" id="brave-down" hidden><span>Brave isn't responding</span><button id="restart-brave">Restart Brave</button></div>
       <div class="takeover" id="takeover" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span id="takeover-text"></span><button id="take-control">Take control</button></div>
+      <form class="steer" id="steer-form">
+        <input id="steer-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="1000" placeholder="Steer the agent" aria-label="Steer the agent">
+        <button class="ghost" type="submit">Steer</button>
+      </form>
     </main>
 
     <aside class="panel" id="panel" hidden>
       <div class="panel-head"><div class="tabs segments" role="tablist">
         <button role="tab" data-tab="activity" aria-selected="true">Activity</button>
         <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+        <button role="tab" data-tab="skills" aria-selected="false">Skills</button>
         </div>
         <button class="icon small" id="close-panel" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
@@ -142,6 +171,22 @@
         </section>
 
         <section>
+          <h3>Guardrails</h3>
+          <div class="group-card">
+            <div class="field field-stack">
+              <span>Strictness</span>
+              <div class="segments compact full" id="strictness-select" role="radiogroup" aria-label="Policy strictness">
+                <button type="button" role="radio" data-strictness="off" aria-checked="false">Off</button>
+                <button type="button" role="radio" data-strictness="standard" aria-checked="false">Standard</button>
+                <button type="button" role="radio" data-strictness="careful" aria-checked="false">Careful</button>
+                <button type="button" role="radio" data-strictness="strict" aria-checked="false">Strict</button>
+              </div>
+            </div>
+          </div>
+          <p class="hint" id="strictness-hint"></p>
+        </section>
+
+        <section>
           <h3>Ask before acting on</h3>
           <div class="group-card">
             <form class="rule-form" id="rule-form">
@@ -186,14 +231,61 @@
         <p class="about">Ridealong <span id="version"></span></p>
       </div>
 
+      <div class="pane" id="pane-skills" hidden>
+        <div id="skills-panel">
+          <section>
+            <h3>Skills</h3>
+            <div class="group-card">
+              <form class="skill-form" id="skill-form">
+                <input id="skill-id" type="text" placeholder="skill-id" aria-label="Skill id" autocomplete="off" autocapitalize="off" spellcheck="false">
+                <input id="skill-name" type="text" placeholder="Skill name" aria-label="Skill name" autocomplete="off">
+                <textarea id="skill-content" rows="4" placeholder="# My skill&#10;&#10;Instructions for the agent..." aria-label="Skill Markdown"></textarea>
+                <div class="send-row">
+                  <button class="ghost" id="skill-save" type="submit">Save skill</button>
+                  <button class="link" id="skill-cancel" type="button" hidden>Cancel</button>
+                </div>
+              </form>
+              <ul class="item-list" id="skills-list"></ul>
+            </div>
+            <p class="hint">Markdown skills are saved locally and exposed to agents as MCP resources and tools.</p>
+          </section>
+
+          <section>
+            <h3>Routines</h3>
+            <div class="group-card">
+              <ul class="item-list" id="routines-list"></ul>
+            </div>
+            <p class="hint">Scheduled routines run saved skills or prompts with their own approval strictness.</p>
+          </section>
+
+          <section>
+            <h3>Memory</h3>
+            <div class="group-card">
+              <ul class="item-list" id="memory-list"></ul>
+            </div>
+            <p class="hint">Plain Markdown notes written by agents. View or delete any note here.</p>
+          </section>
+          <p class="hint" id="skills-status" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+
       <footer class="foot">
         <span class="dot" id="connection-dot"></span>
         <span id="connection">Connecting</span>
         <span class="stale" id="stale" hidden></span>
-        <span class="size"><span id="size"></span><span id="ping"></span></span>
+        <span class="size"><span id="stream-latency"></span><span id="size"></span><span id="ping"></span></span>
         <button class="link" id="reconnect">Reconnect</button>
       </footer>
     </aside>
+  </div>
+
+  <div class="control-bar" id="control-bar" role="toolbar" aria-label="Agent controls" hidden>
+    <button class="ghost" id="control-takeover" type="button">Take over</button>
+    <button class="ghost" id="control-handback" type="button">Hand back</button>
+    <button class="panic" id="control-stop" type="button" aria-label="Stop the agent">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      <span>Stop</span>
+    </button>
   </div>
 
   <script type="module" src="/app.js"></script>

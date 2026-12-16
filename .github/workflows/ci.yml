@@ -16,13 +16,53 @@ jobs:
         working-directory: viewer
       - run: npm test
         working-directory: viewer
+      - name: Shared
+        run: node --test shared/test/*.test.mjs
+      - name: Supervisor
+        run: node --test docker/test/*.test.mjs
       - name: Bridge
         run: node --test mcp/test/*.test.mjs
+      - name: Desktop
+        run: node --test desktop/test/*.test.mjs
+      - name: Voice
+        run: node --test voice/test/*.test.mjs
+      - name: Host
+        run: node --test host/test/*.test.mjs
+      - name: CLI
+        run: node --test cli/test/*.test.mjs
+      - name: Skills
+        run: node --test skills/test/*.test.mjs
+      - name: Contract
+        run: |
+          if [ -f tests/contract/driver-contract.test.mjs ]; then
+            node --test tests/contract/driver-contract.test.mjs
+          else
+            echo "tests/contract/driver-contract.test.mjs is not present; skipping contract tests"
+          fi
+      - name: Driver
+        run: cargo test --locked
+        working-directory: driver
       - name: Syntax
         run: |
           node --check mcp/ridealong-mcp.mjs
+          node --check cli/host.mjs
+          node --check cli/main.mjs
+          node --check cli/connect.mjs
           node --check ridealong-cursor/background.js
           node --check ridealong-cursor/cursor.js
+          node --check docker/supervise.mjs
+          node --check viewer/server.mjs
+          node --check viewer/public/app.js
+          node --check viewer/rfb-filter.mjs
+          for file in shared/*.mjs; do node --check "$file"; done
+          node --check shared/frame-protocol.mjs
+          node --check shared/overlay-protocol.mjs
+          node --check shared/policy.mjs
+          node --check shared/desktop-protocol.mjs
+          node --check shared/host-protocol.mjs
+          for file in host/*.mjs host/platform/*.mjs; do if [ -e "$file" ]; then node --check "$file"; fi; done
+          for file in desktop/*.mjs skills/*.mjs tests/contract/*.mjs; do if [ -e "$file" ]; then node --check "$file"; fi; done
+          for file in voice/*.mjs voice/providers/*.mjs; do if [ -e "$file" ]; then node --check "$file"; fi; done
       - name: Shell
         run: shellcheck --severity=warning docker/ridealong-mcp scripts/remove-host-install
       - name: Package
