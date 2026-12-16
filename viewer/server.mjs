@@ -503,8 +503,11 @@ const driverPanic = (reason) => {
   if (!call) return driverCall("leaseRevoke", { reason }).catch(() => {});
   return Promise.resolve().then(call).catch(() => driverCall("leaseRevoke", { reason })).catch(() => {});
 };
+let driverResume = Promise.resolve();
 const syncDriverLease = () => {
-  driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() || pauseActive() }).catch(() => {});
+  driverResume
+    .then(() => driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() || pauseActive() }))
+    .catch(() => {});
 };
 const pauseFields = () => ({
   hostMode: HOST_MODE,
@@ -524,6 +527,12 @@ const clearHumanPause = () => {
   state.panicActive = false;
   state.panicReason = "";
   state.panicAt = null;
+  // The driver keeps its own panic / human-input lock and refuses to unlock the
+  // lease until it is cleared explicitly, so resuming here must clear it too.
+  if (changed) {
+    driverResume = driverCall("clearHumanActive", { leaseToken, ownerSessionId: followed, clearPanic: true })
+      .catch(() => {});
+  }
   return changed;
 };
 

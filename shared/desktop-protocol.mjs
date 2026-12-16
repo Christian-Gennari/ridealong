@@ -14,6 +14,7 @@ export const DESKTOP_ERROR = Object.freeze({
   DRIVER_UNAVAILABLE: "driver_unavailable",
   INVALID_ARGS: "invalid_args",
   LAUNCH_DENIED: "launch_denied",
+  WINDOW_NOT_OWNED: "window_not_owned",
 });
 
 // Tools that inject input or change desktop state. Each one carries the current

@@ -84,6 +84,43 @@ export async function killProcessGroup(pgid, { termMs = 2000, pollMs = 50 } = {}
   return { alive: isProcessGroupAlive(n), escalated: true };
 }
 
+export function readProcessStat(pid) {
+  if (process.platform !== "linux") return null;
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  let raw;
+  try {
+    raw = fs.readFileSync(`/proc/${n}/stat`, "utf8");
+  } catch {
+    return null;
+  }
+  const rightParen = raw.lastIndexOf(")");
+  if (rightParen < 0) return null;
+  const fields = raw.slice(rightParen + 1).trimStart().split(/\s+/);
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
+  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || !Number.isInteger(session)) {
+    return { pid: n, state: fields[0] || "", ppid: null, pgrp: null, session: null };
+  }
+  return { pid: n, state: fields[0] || "", ppid, pgrp, session };
+}
+
+export function readProcessAncestry(pid, { maxDepth = 32 } = {}) {
+  const chain = [];
+  const seen = new Set();
+  let current = Number(pid);
+  const limit = Math.max(1, Number(maxDepth) || 32);
+  while (Number.isInteger(current) && current > 1 && !seen.has(current) && chain.length < limit) {
+    seen.add(current);
+    const stat = readProcessStat(current);
+    if (!stat) break;
+    chain.push(stat);
+    current = stat.ppid;
+  }
+  return chain;
+}
+
 export function findPidsByEnvMarker(key, value) {
   if (process.platform !== "linux") return [];
   if (typeof key !== "string" || !key || value === undefined || value === null) return [];

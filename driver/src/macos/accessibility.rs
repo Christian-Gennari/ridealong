@@ -228,12 +228,10 @@ pub fn normalize_ax_action(raw: &str) -> String {
 }
 
 fn node_name(raw: &RawAxNode) -> String {
-    for candidate in [&raw.title, &raw.description, &raw.value] {
-        if let Some(text) = candidate {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+    for text in [&raw.title, &raw.description, &raw.value].into_iter().flatten() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     String::new()

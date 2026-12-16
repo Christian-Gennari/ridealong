@@ -157,9 +157,9 @@ fn convert_to_rgba(
     let height_usize = height as usize;
     let bpp_bits = bits_per_pixel as usize;
     let pad_bits = scanline_pad.max(8) as usize;
-    let stride_bits = (width_usize * bpp_bits + pad_bits - 1) / pad_bits * pad_bits;
+    let stride_bits = (width_usize * bpp_bits).div_ceil(pad_bits) * pad_bits;
     let stride = stride_bits / 8;
-    let bytes_per_pixel = (bpp_bits + 7) / 8;
+    let bytes_per_pixel = bpp_bits.div_ceil(8);
     let required = stride.saturating_mul(height_usize);
     if bytes_per_pixel == 0 || data.len() < required {
         return Err(DriverError::Internal(format!(

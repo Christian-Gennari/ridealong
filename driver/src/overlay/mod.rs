@@ -91,65 +91,73 @@ pub fn parse_annotation_value(raw: &Value, index: usize) -> Result<Annotation, D
             AnnotationKind::all_names().join(", ")
         )));
     };
-    let mut annotation = Annotation::default();
-    annotation.kind = kind;
-    annotation.id = opt_annotation_string(object, "id")
-        .unwrap_or_else(|| format!("ann-{}", index + 1));
-    annotation.color = match object.get("color").and_then(Value::as_str) {
-        Some(color) => normalize_color(color),
-        None => DEFAULT_COLOR.to_string(),
-    };
-    annotation.stroke_width = match object.get("strokeWidth") {
-        None | Some(Value::Null) => DEFAULT_STROKE_WIDTH,
-        Some(value) => match value_as_number(value) {
-            Some(number) => number.round().clamp(1.0, 20.0) as i32,
-            None => {
-                return Err(DriverError::InvalidArgs(format!(
-                    "annotation[{index}].strokeWidth must be a finite number"
-                )))
+    let steps = match object.get("steps") {
+        Some(Value::Array(steps)) => {
+            let parsed_steps: Vec<String> = steps
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|step| step.trim().to_string())
+                .filter(|step| !step.is_empty())
+                .map(|step| step.chars().take(200).collect())
+                .take(12)
+                .collect();
+            if parsed_steps.is_empty() {
+                None
+            } else {
+                Some(parsed_steps)
             }
-        },
-    };
-    annotation.ttl_ms = match object.get("ttlMs") {
-        None | Some(Value::Null) => DEFAULT_TTL_MS,
-        Some(value) => match value_as_number(value) {
-            Some(number) => number
-                .round()
-                .clamp(MIN_TTL_MS as f64, MAX_TTL_MS as f64) as u64,
-            None => {
-                return Err(DriverError::InvalidArgs(format!(
-                    "annotation[{index}].ttlMs must be a finite number"
-                )))
-            }
-        },
-    };
-    annotation.ref_id = opt_annotation_string(object, "ref");
-    annotation.label = opt_annotation_string(object, "label")
-        .map(|label| label.chars().take(240).collect());
-    annotation.text = opt_annotation_string(object, "text")
-        .map(|text| text.chars().take(400).collect());
-    if let Some(Value::Array(steps)) = object.get("steps") {
-        let parsed_steps: Vec<String> = steps
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|step| step.trim().to_string())
-            .filter(|step| !step.is_empty())
-            .map(|step| step.chars().take(200).collect())
-            .take(12)
-            .collect();
-        if !parsed_steps.is_empty() {
-            annotation.steps = Some(parsed_steps);
         }
-    }
-    annotation.x = opt_annotation_i32(object, "x", index)?;
-    annotation.y = opt_annotation_i32(object, "y", index)?;
-    annotation.width = opt_annotation_i32(object, "width", index)?;
-    annotation.height = opt_annotation_i32(object, "height", index)?;
-    annotation.radius = opt_annotation_i32(object, "radius", index)?;
-    annotation.from_x = opt_annotation_i32(object, "fromX", index)?;
-    annotation.from_y = opt_annotation_i32(object, "fromY", index)?;
-    annotation.to_x = opt_annotation_i32(object, "toX", index)?;
-    annotation.to_y = opt_annotation_i32(object, "toY", index)?;
+        _ => None,
+    };
+    let mut annotation = Annotation {
+        kind,
+        id: opt_annotation_string(object, "id")
+            .unwrap_or_else(|| format!("ann-{}", index + 1)),
+        color: match object.get("color").and_then(Value::as_str) {
+            Some(color) => normalize_color(color),
+            None => DEFAULT_COLOR.to_string(),
+        },
+        stroke_width: match object.get("strokeWidth") {
+            None | Some(Value::Null) => DEFAULT_STROKE_WIDTH,
+            Some(value) => match value_as_number(value) {
+                Some(number) => number.round().clamp(1.0, 20.0) as i32,
+                None => {
+                    return Err(DriverError::InvalidArgs(format!(
+                        "annotation[{index}].strokeWidth must be a finite number"
+                    )))
+                }
+            },
+        },
+        ttl_ms: match object.get("ttlMs") {
+            None | Some(Value::Null) => DEFAULT_TTL_MS,
+            Some(value) => match value_as_number(value) {
+                Some(number) => number
+                    .round()
+                    .clamp(MIN_TTL_MS as f64, MAX_TTL_MS as f64) as u64,
+                None => {
+                    return Err(DriverError::InvalidArgs(format!(
+                        "annotation[{index}].ttlMs must be a finite number"
+                    )))
+                }
+            },
+        },
+        ref_id: opt_annotation_string(object, "ref"),
+        label: opt_annotation_string(object, "label")
+            .map(|label| label.chars().take(240).collect()),
+        text: opt_annotation_string(object, "text")
+            .map(|text| text.chars().take(400).collect()),
+        steps,
+        x: opt_annotation_i32(object, "x", index)?,
+        y: opt_annotation_i32(object, "y", index)?,
+        width: opt_annotation_i32(object, "width", index)?,
+        height: opt_annotation_i32(object, "height", index)?,
+        radius: opt_annotation_i32(object, "radius", index)?,
+        from_x: opt_annotation_i32(object, "fromX", index)?,
+        from_y: opt_annotation_i32(object, "fromY", index)?,
+        to_x: opt_annotation_i32(object, "toX", index)?,
+        to_y: opt_annotation_i32(object, "toY", index)?,
+        ..Default::default()
+    };
     annotation.normalize();
     Ok(annotation)
 }
@@ -567,7 +575,7 @@ impl OverlayManager {
             map.insert(
                 "windowId".to_string(),
                 self.window_id()
-                    .map(|id| Value::from(id))
+                    .map(Value::from)
                     .unwrap_or(Value::Null),
             );
             map.insert(

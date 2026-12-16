@@ -752,3 +752,52 @@ test("host-stream relays frames only when host mode is enabled", async (t) => {
   });
   assert.notEqual(refused, "open");
 });
+
+test("resuming after Stop clears the desktop driver's panic lock before unlocking the lease", async (t) => {
+  const net = await import("node:net");
+  const os = await import("node:os");
+  const fsp = await import("node:fs/promises");
+  const pathMod = await import("node:path");
+  const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), "ra-drv-"));
+  const sock = pathMod.join(dir, "desktop.sock");
+  const calls = [];
+  let panicLocked = false;
+  const fake = net.createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf("\n")) !== -1) {
+        const msg = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        calls.push({ method: msg.method, params: msg.params });
+        let reply = { jsonrpc: "2.0", id: msg.id, result: { ok: true } };
+        if (msg.method === "panic") panicLocked = true;
+        if (msg.method === "clear_human_active" && msg.params?.clearPanic) panicLocked = false;
+        if (msg.method === "lease_set" && msg.params?.locked === false && panicLocked) {
+          reply = { jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "control_locked", data: { code: "control_locked" } } };
+        }
+        conn.write(`${JSON.stringify(reply)}\n`);
+      }
+    });
+  });
+  await new Promise((r) => fake.listen(sock, r));
+  t.after(async () => { fake.close(); await fsp.rm(dir, { recursive: true, force: true }); });
+
+  const viewer = api(await start(16339, { RIDEALONG_DESKTOP_SOCK: sock }));
+  const id = await viewer.join("Claude");
+  await viewer.call("/api/follow", { id });
+  await viewer.call("/api/panic", { reason: "Stop button" });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(panicLocked, true);
+
+  await viewer.call("/api/mode", { mode: "auto" });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(panicLocked, false, "driver panic lock must be cleared on resume");
+  const methods = calls.map((c) => c.method);
+  const clearAt = methods.lastIndexOf("clear_human_active");
+  const unlockAt = calls.findLastIndex((c) => c.method === "lease_set" && c.params?.locked === false);
+  assert.ok(clearAt !== -1, `expected clear_human_active, got ${methods.join(",")}`);
+  assert.ok(unlockAt > clearAt, "lease unlock must follow the panic clear");
+  await viewer.call("/api/session/end", { id });
+});

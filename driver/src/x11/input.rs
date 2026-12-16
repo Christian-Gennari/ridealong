@@ -1,4 +1,5 @@
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::protocol::xtest::ConnectionExt as _;
 
 use super::{
@@ -108,6 +109,68 @@ impl X11Backend {
         self.shift_keycode
     }
 
+    pub fn has_spare_keycode(&self) -> bool {
+        self.spare_keycode.is_some()
+    }
+
+    fn change_spare_keycode_mapping(&mut self, keysyms: &[u32]) -> Result<(), DriverError> {
+        let keycode = self.spare_keycode.ok_or_else(|| {
+            DriverError::UnsupportedCapability(
+                "no spare keycode is available for remapping".to_string(),
+            )
+        })?;
+        let keysyms_per_keycode = self.keysyms_per_keycode.max(1);
+        self.conn
+            .change_keyboard_mapping(1, keycode, keysyms_per_keycode, keysyms)
+            .map_err(|error| connection_error("change keyboard mapping", error))?
+            .check()
+            .map_err(|error| super::reply_error("change keyboard mapping", error))?;
+        self.sync()
+    }
+
+    fn set_spare_keysym(&mut self, keysym: u32) -> Result<(), DriverError> {
+        let mut keysyms = vec![0u32; self.keysyms_per_keycode.max(1) as usize];
+        keysyms[0] = keysym;
+        self.change_spare_keycode_mapping(&keysyms)
+    }
+
+    fn restore_spare_keycode_mapping(&mut self) -> Result<(), DriverError> {
+        if self.spare_keycode.is_none() {
+            return Ok(());
+        }
+        let keysyms_per_keycode = self.keysyms_per_keycode.max(1) as usize;
+        let mut keysyms = vec![0u32; keysyms_per_keycode];
+        let copy_len = self.spare_original_keysyms.len().min(keysyms_per_keycode);
+        keysyms[..copy_len].copy_from_slice(&self.spare_original_keysyms[..copy_len]);
+        self.change_spare_keycode_mapping(&keysyms)
+    }
+
+    pub fn tap_with_remapped_spare(&mut self, keysym: u32) -> Result<(), DriverError> {
+        if self.spare_keycode.is_none() {
+            return Err(DriverError::UnsupportedCapability(
+                "no spare keycode is available for remapping".to_string(),
+            ));
+        }
+        let tap_result = self.set_spare_keysym(keysym).and_then(|_| {
+            let keycode = self
+                .spare_keycode
+                .ok_or_else(|| {
+                    DriverError::UnsupportedCapability(
+                        "no spare keycode is available for remapping".to_string(),
+                    )
+                })?;
+            self.key_tap(keycode)?;
+            self.sync()
+        });
+        let restore_result = self.restore_spare_keycode_mapping();
+        match tap_result {
+            Ok(()) => restore_result,
+            Err(error) => {
+                let _ = restore_result;
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn button_code(name: &str) -> Option<u8> {
@@ -132,6 +195,8 @@ pub fn button_name(code: u8) -> String {
     }
 }
 
+pub const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
+
 pub fn char_to_keysym(character: char) -> Option<u32> {
     match character {
         '\n' | '\r' => Some(KEYSYM_RETURN),
@@ -141,6 +206,35 @@ pub fn char_to_keysym(character: char) -> Option<u32> {
         c if (c as u32) >= 0xa0 && (c as u32) <= 0xff => Some(c as u32),
         _ => None,
     }
+}
+
+/// Keysym used when injecting a character with the keyboard: the legacy
+/// Latin-1/ASCII keysym when one exists, otherwise the Unicode keysym
+/// `0x01000000 | codepoint`.
+pub fn char_to_keysym_for_typing(character: char) -> u32 {
+    char_to_keysym(character).unwrap_or(UNICODE_KEYSYM_BASE | character as u32)
+}
+
+/// XKB pairs legacy uppercase and lowercase keysyms on the first two levels.
+/// A temporarily remapped legacy uppercase character therefore needs Shift
+/// during the key event; Unicode keysyms are not case-paired by XKB.
+pub fn char_needs_shift_when_remapped(character: char) -> bool {
+    char_to_keysym(character).is_some() && character.is_uppercase()
+}
+
+/// Pick a spare keycode: the highest keycode in `min_keycode..=max_keycode`
+/// that has no keysyms. A keycode with any keysym is considered used.
+pub fn select_spare_keycode(
+    min_keycode: u8,
+    max_keycode: u8,
+    used_keycodes: &[u8],
+) -> Option<u8> {
+    if min_keycode > max_keycode {
+        return None;
+    }
+    (min_keycode..=max_keycode)
+        .rev()
+        .find(|keycode| !used_keycodes.contains(keycode))
 }
 
 pub fn named_key_to_keysym(name: &str) -> Option<u32> {
@@ -201,4 +295,35 @@ pub fn named_key_to_keysym(name: &str) -> Option<u32> {
         _ => return None,
     };
     Some(keysym)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_spare_keycode_picks_highest_unused_keycode() {
+        assert_eq!(select_spare_keycode(8, 255, &[]), Some(255));
+        assert_eq!(select_spare_keycode(8, 255, &[255, 254]), Some(253));
+        assert_eq!(select_spare_keycode(8, 12, &[9, 10, 11]), Some(12));
+        assert_eq!(select_spare_keycode(8, 12, &[8, 9, 10, 11, 12]), None);
+        assert_eq!(select_spare_keycode(12, 8, &[]), None);
+    }
+
+    #[test]
+    fn char_to_keysym_for_typing_uses_legacy_then_unicode_keysym() {
+        assert_eq!(char_to_keysym_for_typing('a'), 0x0061);
+        assert_eq!(char_to_keysym_for_typing('!'), 0x0021);
+        assert_eq!(char_to_keysym_for_typing('Å'), 0x00c5);
+        assert_eq!(char_to_keysym_for_typing('\n'), KEYSYM_RETURN);
+        assert_eq!(char_to_keysym_for_typing('€'), UNICODE_KEYSYM_BASE | 0x20ac);
+        assert_eq!(char_to_keysym_for_typing('日'), UNICODE_KEYSYM_BASE | 0x65e5);
+        assert_eq!(char_to_keysym_for_typing('😀'), UNICODE_KEYSYM_BASE | 0x1f600);
+        assert!(char_needs_shift_when_remapped('Å'));
+        assert!(char_needs_shift_when_remapped('A'));
+        assert!(!char_needs_shift_when_remapped('å'));
+        assert!(!char_needs_shift_when_remapped('×'));
+        assert!(!char_needs_shift_when_remapped('Ж'));
+        assert!(!char_needs_shift_when_remapped('€'));
+    }
 }

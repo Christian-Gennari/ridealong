@@ -16,6 +16,8 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::session::DriverError;
 
+use self::input::select_spare_keycode;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Atoms {
     pub net_client_list: Atom,
@@ -35,6 +37,9 @@ pub struct X11Backend {
     pub(crate) atoms: Atoms,
     pub(crate) keymap: HashMap<u32, (u8, bool)>,
     pub(crate) shift_keycode: u8,
+    pub(crate) keysyms_per_keycode: u8,
+    pub(crate) spare_keycode: Option<u8>,
+    pub(crate) spare_original_keysyms: Vec<u32>,
     pub(crate) has_xtest: bool,
     pub(crate) has_xshm: bool,
     pub(crate) bits_per_pixel: u8,
@@ -107,15 +112,18 @@ impl X11Backend {
             wm_delete_window: intern("WM_DELETE_WINDOW")?,
         };
 
-        let (keymap, shift_keycode) = build_keymap(&conn)?;
+        let keymap_info = build_keymap(&conn)?;
 
         Ok(Self {
             conn,
             root,
             display: display.to_string(),
             atoms,
-            keymap,
-            shift_keycode,
+            keymap: keymap_info.keymap,
+            shift_keycode: keymap_info.shift_keycode,
+            keysyms_per_keycode: keymap_info.keysyms_per_keycode,
+            spare_keycode: keymap_info.spare_keycode,
+            spare_original_keysyms: keymap_info.spare_original_keysyms,
             has_xtest,
             has_xshm,
             bits_per_pixel,
@@ -175,7 +183,15 @@ impl X11Backend {
     }
 }
 
-fn build_keymap(conn: &RustConnection) -> Result<(HashMap<u32, (u8, bool)>, u8), String> {
+struct KeymapInfo {
+    keymap: HashMap<u32, (u8, bool)>,
+    shift_keycode: u8,
+    keysyms_per_keycode: u8,
+    spare_keycode: Option<u8>,
+    spare_original_keysyms: Vec<u32>,
+}
+
+fn build_keymap(conn: &RustConnection) -> Result<KeymapInfo, String> {
     let setup = conn.setup();
     let min_keycode = setup.min_keycode;
     let max_keycode = setup.max_keycode;
@@ -187,32 +203,57 @@ fn build_keymap(conn: &RustConnection) -> Result<(HashMap<u32, (u8, bool)>, u8),
         .map_err(|error| format!("get keyboard mapping: {error}"))?;
     let per_keycode = reply.keysyms_per_keycode.max(1) as usize;
     let mut keymap = HashMap::new();
+    let mut used_keycodes = Vec::new();
+    let mut rows: Vec<(u8, Vec<u32>)> = Vec::new();
+
+    for (index, chunk) in reply.keysyms.chunks(per_keycode).enumerate() {
+        let keycode = min_keycode.wrapping_add(index as u8);
+        if keycode > max_keycode {
+            break;
+        }
+        let mut row = vec![0u32; per_keycode];
+        let copy_len = chunk.len().min(per_keycode);
+        row[..copy_len].copy_from_slice(&chunk[..copy_len]);
+        if row.iter().any(|&keysym| keysym != 0) {
+            used_keycodes.push(keycode);
+        }
+        rows.push((keycode, row));
+    }
 
     for column in 0..per_keycode.min(2) {
-        for (index, chunk) in reply.keysyms.chunks(per_keycode).enumerate() {
-            let Some(&keysym) = chunk.get(column) else {
-                continue;
-            };
+        for (keycode, row) in &rows {
+            let keysym = row[column];
             if keysym == 0 {
                 continue;
             }
-            let keycode = min_keycode.wrapping_add(index as u8);
-            if keycode > max_keycode {
-                continue;
-            }
             if column == 0 {
-                keymap.insert(keysym, (keycode, false));
+                keymap.insert(keysym, (*keycode, false));
             } else {
-                keymap.entry(keysym).or_insert((keycode, true));
+                keymap.entry(keysym).or_insert((*keycode, true));
             }
         }
     }
+
+    let spare_keycode = select_spare_keycode(min_keycode, max_keycode, &used_keycodes);
+    let spare_original_keysyms = spare_keycode
+        .and_then(|keycode| {
+            rows.iter()
+                .find(|(candidate, _)| *candidate == keycode)
+                .map(|(_, row)| row.clone())
+        })
+        .unwrap_or_default();
 
     let shift_keycode = keymap
         .get(&0xffe1)
         .map(|(keycode, _)| *keycode)
         .unwrap_or(50);
-    Ok((keymap, shift_keycode))
+    Ok(KeymapInfo {
+        keymap,
+        shift_keycode,
+        keysyms_per_keycode: per_keycode as u8,
+        spare_keycode,
+        spare_original_keysyms,
+    })
 }
 
 pub(crate) fn event_type_key_press() -> u8 {

@@ -26,7 +26,8 @@ use crate::wayland;
 use crate::x11::damage::{compute_dirty_tiles, TileDiff};
 use crate::x11::raw_input::RawInputMonitor;
 use crate::x11::input::{
-    button_code, button_name, char_to_keysym, named_key_to_keysym, KEYSYM_ALT_L, KEYSYM_ALT_R,
+    button_code, button_name, char_needs_shift_when_remapped, char_to_keysym,
+    char_to_keysym_for_typing, named_key_to_keysym, KEYSYM_ALT_L, KEYSYM_ALT_R,
     KEYSYM_BACKSPACE, KEYSYM_CONTROL_L, KEYSYM_CONTROL_R, KEYSYM_DELETE, KEYSYM_DOWN,
     KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_F1, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_PAGE_DOWN,
     KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R, KEYSYM_SPACE,
@@ -635,9 +636,7 @@ fn handle_json_line(shared: &Shared, line: &str) -> Option<String> {
     };
 
     let result = dispatch_method(shared, method, &params);
-    if id.is_none() {
-        return None;
-    }
+    id.as_ref()?;
     Some(match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id_for_response, "result": result}).to_string(),
         Err(error) => error_json(
@@ -1028,19 +1027,79 @@ fn opt_i32_array(
     }
 }
 
-fn platform_capabilities_json() -> Value {
+const LINUX_CONTAINMENT_HOST: &str = "systemd_user_slice_cgroup_kill";
+const LINUX_CONTAINMENT_CONTAINER: &str = "container_init_subreaper_process_group";
+const LINUX_HOST_CONTAINMENT_LIMITATION: &str =
+    "Linux containment requires a systemd user session and cgroup v2 for cgroup.kill; --unsafe-no-systemd degrades to process groups without cgroup.kill.";
+const LINUX_CONTAINER_CONTAINMENT_LIMITATION: &str =
+    "Linux container containment uses the PID 1 init subreaper and per-session process group kill instead of systemd slices or cgroup.kill.";
+
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn select_linux_containment(
+    host_mode: bool,
+    container_env: Option<&str>,
+    dockerenv_present: bool,
+    init_sock_env: Option<&str>,
+    init_sock_present: bool,
+) -> &'static str {
+    if host_mode {
+        return LINUX_CONTAINMENT_HOST;
+    }
+    let init_sock_configured = init_sock_env
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if env_flag_enabled(container_env)
+        || dockerenv_present
+        || init_sock_configured
+        || init_sock_present
+    {
+        LINUX_CONTAINMENT_CONTAINER
+    } else {
+        LINUX_CONTAINMENT_HOST
+    }
+}
+
+fn linux_containment(host_mode: bool) -> &'static str {
+    let container_env = std::env::var("RIDEALONG_CONTAINER").ok();
+    let init_sock_env = std::env::var("RIDEALONG_INIT_SOCK").ok();
+    let dockerenv_present = Path::new("/.dockerenv").exists();
+    let init_sock_present = Path::new("/tmp/ridealong/init.sock").exists();
+    select_linux_containment(
+        host_mode,
+        container_env.as_deref(),
+        dockerenv_present,
+        init_sock_env.as_deref(),
+        init_sock_present,
+    )
+}
+
+fn platform_capabilities_json(host_mode: bool) -> Value {
     match std::env::consts::OS {
         "macos" => crate::macos::platform_capabilities(),
         "windows" => crate::windows::platform_capabilities(),
-        _ => json!({
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "containment": "systemd_user_slice_cgroup_kill",
-            "limitations": [
-                "Linux containment requires a systemd user session and cgroup v2 for cgroup.kill; --unsafe-no-systemd degrades to process groups without cgroup.kill.",
-                "Wayland capture and input require xdg-desktop-portal ScreenCast and RemoteDesktop."
-            ]
-        }),
+        _ => {
+            let containment = linux_containment(host_mode);
+            let containment_limitation = if containment == LINUX_CONTAINMENT_CONTAINER {
+                LINUX_CONTAINER_CONTAINMENT_LIMITATION
+            } else {
+                LINUX_HOST_CONTAINMENT_LIMITATION
+            };
+            json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "containment": containment,
+                "limitations": [
+                    containment_limitation,
+                    "Wayland capture and input require xdg-desktop-portal ScreenCast and RemoteDesktop."
+                ]
+            })
+        }
     }
 }
 
@@ -1058,7 +1117,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
     let atspi_available = atspi::is_available();
     let audio_status = audio::AudioStatus::probe();
     let status = shared.panic.snapshot();
-    let platform_capabilities = platform_capabilities_json();
+    let platform_capabilities = platform_capabilities_json(shared.host_mode);
     Ok(json!({
         "backend": shared.backend,
         "display": shared.display,
@@ -1078,7 +1137,7 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "compositor": shared.compositor,
         "keeper": true,
         "platform_capabilities": platform_capabilities,
-        "platformCapabilities": platform_capabilities_json(),
+        "platformCapabilities": platform_capabilities_json(shared.host_mode),
     }))
 }
 
@@ -1663,6 +1722,23 @@ fn method_scroll(shared: &Shared, params: &Map<String, Value>) -> Result<Value, 
     Ok(json!({"ok": true}))
 }
 
+fn character_needs_remapping(x11: &X11Backend, character: char) -> bool {
+    x11.lookup_keysym(char_to_keysym_for_typing(character)).is_none()
+}
+
+fn type_text_uses_clipboard(x11: &X11Backend, characters: &[char], method: &str) -> bool {
+    if method == "clipboard" {
+        return true;
+    }
+    if method != "auto" {
+        return false;
+    }
+    characters
+        .iter()
+        .any(|character| character_needs_remapping(x11, *character))
+        && !x11.has_spare_keycode()
+}
+
 fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
     let lease_token = opt_string(params, "leaseToken")?;
@@ -1679,17 +1755,9 @@ fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
     }
 
     let characters: Vec<char> = text.chars().collect();
-    let use_clipboard = if method == "clipboard" {
-        true
-    } else if method == "auto" {
+    let use_clipboard = {
         let x11 = lock_x11(shared);
-        characters.iter().any(|character| {
-            char_to_keysym(*character)
-                .and_then(|keysym| x11.lookup_keysym(keysym))
-                .is_none()
-        })
-    } else {
-        false
+        type_text_uses_clipboard(&x11, &characters, &method)
     };
 
     if use_clipboard {
@@ -1738,40 +1806,65 @@ fn method_type_text(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
     for (index, character) in characters.iter().enumerate() {
         let sessions = lock_sessions(shared);
         shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
-        let keysym = char_to_keysym(*character).ok_or_else(|| {
-            DriverError::UnsupportedCapability(format!(
-                "cannot type character U+{:04X}",
-                *character as u32
-            ))
-        })?;
+        let keysym = char_to_keysym_for_typing(*character);
         let mut x11 = lock_x11(shared);
-        let Some((keycode, needs_shift)) = x11.lookup_keysym(keysym) else {
+        if let Some((keycode, needs_shift)) = x11.lookup_keysym(keysym) {
+            let shift_keycode = x11.shift_keycode();
+            let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
+            let press_shift = needs_shift && !shift_already_held;
+            if press_shift {
+                x11.key_press(shift_keycode)?;
+            }
+            let result = x11
+                .key_tap(keycode)
+                .and_then(|_| {
+                    if press_shift {
+                        x11.key_release(shift_keycode)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| x11.sync());
+            if let Err(error) = result {
+                if press_shift {
+                    let _ = x11.key_release(shift_keycode);
+                }
+                return Err(error);
+            }
+        } else if x11.has_spare_keycode() {
+            let needs_shift = char_needs_shift_when_remapped(*character);
+            let shift_keycode = x11.shift_keycode();
+            let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
+            let press_shift = needs_shift && !shift_already_held;
+            if press_shift {
+                x11.key_press(shift_keycode)?;
+            }
+            let result = x11
+                .tap_with_remapped_spare(keysym)
+                .and_then(|_| {
+                    if press_shift {
+                        x11.key_release(shift_keycode)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| x11.sync());
+            if let Err(error) = result {
+                if press_shift {
+                    let _ = x11.key_release(shift_keycode);
+                }
+                return Err(error);
+            }
+        } else if char_to_keysym(*character).is_some() {
             return Err(DriverError::UnsupportedCapability(format!(
                 "no keycode is mapped for character U+{:04X}",
                 *character as u32
             )));
-        };
-        let shift_keycode = x11.shift_keycode();
-        let shift_already_held = sessions.is_key_held(&session_id, shift_keycode);
-        let press_shift = needs_shift && !shift_already_held;
-        if press_shift {
-            x11.key_press(shift_keycode)?;
-        }
-        let result = x11
-            .key_tap(keycode)
-            .and_then(|_| {
-                if press_shift {
-                    x11.key_release(shift_keycode)
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|_| x11.sync());
-        if let Err(error) = result {
-            if press_shift {
-                let _ = x11.key_release(shift_keycode);
-            }
-            return Err(error);
+        } else {
+            return Err(DriverError::UnsupportedCapability(format!(
+                "cannot type character U+{:04X}",
+                *character as u32
+            )));
         }
         drop(x11);
         drop(sessions);
@@ -2741,44 +2834,42 @@ fn preflight_batch_actions(
             }
             BatchAction::TypeText { text, method } => {
                 let characters: Vec<char> = text.chars().collect();
-                if method == "keyboard" {
-                    for character in characters {
-                        let keysym = char_to_keysym(character).ok_or_else(|| {
-                            DriverError::UnsupportedCapability(format!(
-                                "actions[{index}] cannot type character U+{:04X}",
-                                character as u32
-                            ))
-                        })?;
-                        if x11.lookup_keysym(keysym).is_none() {
-                            return Err(DriverError::UnsupportedCapability(format!(
-                                "actions[{index}] no keycode is mapped for character U+{:04X}",
-                                character as u32
-                            )));
-                        }
+                let needs_remap = characters
+                    .iter()
+                    .any(|character| character_needs_remapping(x11, *character));
+                let needs_clipboard = method == "clipboard"
+                    || (method == "auto" && needs_remap && !x11.has_spare_keycode());
+                if needs_clipboard {
+                    if x11.lookup_keysym(KEYSYM_CONTROL_L).is_none() {
+                        return Err(DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] no keycode is mapped for Control_L"
+                        )));
                     }
-                } else {
-                    let needs_clipboard = method == "clipboard"
-                        || characters.iter().any(|character| {
-                            char_to_keysym(*character)
-                                .and_then(|keysym| x11.lookup_keysym(keysym))
-                                .is_none()
-                        });
-                    if needs_clipboard {
-                        if x11.lookup_keysym(KEYSYM_CONTROL_L).is_none() {
+                    let v_keysym = char_to_keysym('v').ok_or_else(|| {
+                        DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] cannot map 'v' for clipboard paste"
+                        ))
+                    })?;
+                    if x11.lookup_keysym(v_keysym).is_none() {
+                        return Err(DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] no keycode is mapped for 'v'"
+                        )));
+                    }
+                } else if method == "keyboard" && needs_remap && !x11.has_spare_keycode() {
+                    for character in &characters {
+                        if !character_needs_remapping(x11, *character) {
+                            continue;
+                        }
+                        if char_to_keysym(*character).is_none() {
                             return Err(DriverError::UnsupportedCapability(format!(
-                                "actions[{index}] no keycode is mapped for Control_L"
+                                "actions[{index}] cannot type character U+{:04X}",
+                                *character as u32
                             )));
                         }
-                        let v_keysym = char_to_keysym('v').ok_or_else(|| {
-                            DriverError::UnsupportedCapability(format!(
-                                "actions[{index}] cannot map 'v' for clipboard paste"
-                            ))
-                        })?;
-                        if x11.lookup_keysym(v_keysym).is_none() {
-                            return Err(DriverError::UnsupportedCapability(format!(
-                                "actions[{index}] no keycode is mapped for 'v'"
-                            )));
-                        }
+                        return Err(DriverError::UnsupportedCapability(format!(
+                            "actions[{index}] no keycode is mapped for character U+{:04X}",
+                            *character as u32
+                        )));
                     }
                 }
             }
@@ -2852,4 +2943,47 @@ fn format_iso8601(time: SystemTime) -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         year, month, day, hour, minute, second, millis
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_containment_selection_detects_container_and_keeps_host_mode() {
+        assert_eq!(
+            select_linux_containment(false, None, false, None, false),
+            LINUX_CONTAINMENT_HOST
+        );
+        assert_eq!(
+            select_linux_containment(
+                true,
+                Some("1"),
+                true,
+                Some("/tmp/ridealong/init.sock"),
+                true
+            ),
+            LINUX_CONTAINMENT_HOST
+        );
+        assert_eq!(
+            select_linux_containment(false, Some("1"), false, None, false),
+            LINUX_CONTAINMENT_CONTAINER
+        );
+        assert_eq!(
+            select_linux_containment(false, None, true, None, false),
+            LINUX_CONTAINMENT_CONTAINER
+        );
+        assert_eq!(
+            select_linux_containment(false, None, false, Some("/tmp/ridealong/init.sock"), false),
+            LINUX_CONTAINMENT_CONTAINER
+        );
+        assert_eq!(
+            select_linux_containment(false, None, false, None, true),
+            LINUX_CONTAINMENT_CONTAINER
+        );
+        assert_eq!(
+            select_linux_containment(false, Some("0"), false, Some(""), false),
+            LINUX_CONTAINMENT_HOST
+        );
+    }
 }

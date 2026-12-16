@@ -235,10 +235,7 @@ impl Client {
             }
         }
 
-        loop {
-            let Some(position) = self.in_buf.iter().position(|&byte| byte == b'\n') else {
-                break;
-            };
+        while let Some(position) = self.in_buf.iter().position(|&byte| byte == b'\n') {
             let line_bytes: Vec<u8> = self.in_buf.drain(..=position).collect();
             let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
             let line = line.trim();

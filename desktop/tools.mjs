@@ -535,6 +535,40 @@ export function createDesktopToolHandler({
     return params;
   };
 
+  const normalizeWindowId = (value) => {
+    if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed) return null;
+    try {
+      if (/^0x[0-9a-f]+$/.test(trimmed)) return String(parseInt(trimmed, 16));
+      if (/^\d+$/.test(trimmed)) return String(parseInt(trimmed, 10));
+    } catch {
+      return trimmed;
+    }
+    return trimmed;
+  };
+
+  const assertWindowAccess = async (sessionId, windowId) => {
+    if (typeof adapter?.classifyWindowOwner !== "function") return;
+    const result = await callDriver("windows", { sessionId });
+    const list = Array.isArray(result?.windows)
+      ? result.windows
+      : (Array.isArray(result) ? result : []);
+    const wanted = normalizeWindowId(windowId);
+    const target = list.find((win) => win && typeof win === "object"
+      && normalizeWindowId(win.id ?? win.windowId) === wanted);
+    if (!target || target.pid === undefined || target.pid === null) return;
+    const owner = adapter.classifyWindowOwner({ sessionId, pid: target.pid });
+    if (owner === "other_session") {
+      throw new DesktopError(
+        DESKTOP_ERROR.WINDOW_NOT_OWNED,
+        `window ${windowId} belongs to another agent session`,
+        { windowId },
+      );
+    }
+  };
+
   const parsePointOrRef = (args, { requireButton = false } = {}) => {
     const params = {};
     if (args.x !== undefined || args.y !== undefined) {
@@ -906,23 +940,45 @@ export function createDesktopToolHandler({
     async desktop_windows(args) {
       const sessionId = resolveSessionId(args, { required: false });
       const params = sessionId ? { sessionId } : {};
-      return jsonContent(await callDriver("windows", params));
+      const result = await callDriver("windows", params);
+      const list = Array.isArray(result?.windows)
+        ? result.windows
+        : (Array.isArray(result) ? result : null);
+      if (!list) return jsonContent(result);
+      const windows = list.map((win) => {
+        if (!win || typeof win !== "object") return win;
+        let owner = "none";
+        if (sessionId && typeof adapter?.classifyWindowOwner === "function") {
+          try {
+            owner = adapter.classifyWindowOwner({ sessionId, pid: win.pid });
+          } catch {
+            owner = "none";
+          }
+        }
+        return { ...win, owner };
+      });
+      if (Array.isArray(result)) return jsonContent(windows);
+      return jsonContent({ ...result, windows });
     },
 
     async desktop_focus(args) {
       const sessionId = resolveSessionId(args);
+      const windowId = requireWindowId(args.windowId);
+      await assertWindowAccess(sessionId, windowId);
       const params = await withLease({
         sessionId,
-        windowId: requireWindowId(args.windowId),
+        windowId,
       });
       return jsonContent(await callDriver("focus_window", params));
     },
 
     async desktop_close_window(args) {
       const sessionId = resolveSessionId(args);
+      const windowId = requireWindowId(args.windowId);
+      await assertWindowAccess(sessionId, windowId);
       const params = await withLease({
         sessionId,
-        windowId: requireWindowId(args.windowId),
+        windowId,
       });
       return jsonContent(await callDriver("close_window", params));
     },

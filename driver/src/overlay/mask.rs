@@ -581,13 +581,8 @@ impl OverlayState {
                 self.status.mode = default_status_mode();
             }
         }
-        if let Some(visible) = visible {
-            self.status.visible = visible;
-        } else if self.status.text.trim().is_empty() {
-            self.status.visible = false;
-        } else {
-            self.status.visible = true;
-        }
+        self.status.visible =
+            visible.unwrap_or_else(|| !self.status.text.trim().is_empty());
         self.status_session = session_id.map(ToString::to_string);
         self.bump_generation();
         self.refresh_visibility();
@@ -1002,9 +997,9 @@ fn cursor_layout(cursor: &OverlayCursor) -> RectBounds {
     let mut width = 30u32;
     let mut height = 34u32;
     if let Some(label) = cursor.label.as_ref() {
-        let lines = vec![label.trim().to_string()];
-        if !lines[0].is_empty() {
-            width += text_width(&lines[0].to_uppercase(), TEXT_SCALE) + PILL_PAD_X * 2 + 8;
+        let line = label.trim();
+        if !line.is_empty() {
+            width += text_width(&line.to_uppercase(), TEXT_SCALE) + PILL_PAD_X * 2 + 8;
             height = height.max(7 * TEXT_SCALE as u32 + PILL_PAD_Y * 2);
         }
     }

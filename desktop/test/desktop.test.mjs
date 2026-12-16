@@ -20,6 +20,7 @@ import { createLedgerStore } from "../../shared/ledger.mjs";
 import {
   isPidAlive,
   isProcessGroupAlive,
+  readProcessStat,
   sleep,
 } from "../../shared/session-runtime.mjs";
 import { createDesktopClient } from "../client.mjs";
@@ -612,6 +613,108 @@ test("desktop input tools route coordinates, buttons, keys, lease tokens and cli
 
   const handover = parseToolJson(await handle("desktop_handover", { reason: "Enter the 2FA code" }));
   assert.deepEqual(handover, { ok: true, reason: "Enter the 2FA code", waited: true });
+});
+
+test("desktop window ownership isolates sessions and annotates owner", async (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  ledger.write(makeSessionRecord("sess-self", { pids: [41001] }));
+  ledger.write(makeSessionRecord("sess-other", { pids: [42002] }));
+  ledger.write(makeSessionRecord("sess-done", { status: "verified", pids: [43003] }));
+
+  const { handler: baseHandler } = createDefaultHandler();
+  const handler = async (req, sock) => {
+    const params = req.params || {};
+    if (req.method === "windows") {
+      return {
+        activeWindowId: "0x1",
+        windows: [
+          { id: "0x1", title: "Own", pid: 41001 },
+          { id: "0x2", title: "Other session", pid: 42002 },
+          { id: "0x3", title: "Human", pid: 999999 },
+          { id: "0x4", title: "Finished session", pid: 43003 },
+          { id: "0x5", title: "No pid" },
+        ],
+      };
+    }
+    if (req.method === "focus_window") {
+      return { ok: true, focused: params.windowId, leaseToken: params.leaseToken };
+    }
+    if (req.method === "close_window") {
+      return { ok: true, closed: params.windowId, leaseToken: params.leaseToken };
+    }
+    return baseHandler(req, sock);
+  };
+  const fake = await startFakeDriver(t, handler);
+  const client = createDesktopClient({ socketPath: fake.socketPath });
+  t.after(() => client.close());
+  const adapter = createDesktopSessionAdapter({ driver: null, ledger, sessionsRoot });
+  const handle = createDesktopToolHandler({ driver: client, adapter, getLeaseToken: () => "lease" });
+
+  const windows = parseToolJson(await handle("desktop_windows", { sessionId: "sess-self" }));
+  assert.deepEqual(
+    windows.windows.map((win) => [win.id, win.owner]),
+    [
+      ["0x1", "self"],
+      ["0x2", "other_session"],
+      ["0x3", "none"],
+      ["0x4", "none"],
+      ["0x5", "none"],
+    ],
+  );
+  assert.ok(!JSON.stringify(windows).includes("sess-other"), "other session ids are not leaked");
+
+  const ownFocus = parseToolJson(await handle("desktop_focus", { sessionId: "sess-self", windowId: "0x1" }));
+  assert.equal(ownFocus.focused, "0x1");
+  const ownClose = parseToolJson(await handle("desktop_close_window", { sessionId: "sess-self", windowId: 1 }));
+  assert.equal(ownClose.closed, 1);
+
+  const focusBefore = fake.findCalls("focus_window").length;
+  const closeBefore = fake.findCalls("close_window").length;
+  for (const [tool, windowId] of [
+    ["desktop_focus", "0x2"],
+    ["desktop_close_window", "0x2"],
+    ["desktop_focus", 2],
+    ["desktop_close_window", 2],
+  ]) {
+    await assert.rejects(
+      handle(tool, { sessionId: "sess-self", windowId }),
+      (err) => err instanceof DesktopError &&
+        err.code === DESKTOP_ERROR.WINDOW_NOT_OWNED &&
+        /window (?:0x)?2 belongs to another agent session/.test(err.message),
+      `${tool} ${windowId}`,
+    );
+  }
+  assert.equal(fake.findCalls("focus_window").length, focusBefore, "refused focus never reaches the driver");
+  assert.equal(fake.findCalls("close_window").length, closeBefore, "refused close never reaches the driver");
+
+  const humanFocus = parseToolJson(await handle("desktop_focus", { sessionId: "sess-self", windowId: "0x3" }));
+  assert.equal(humanFocus.focused, "0x3");
+  const humanClose = parseToolJson(await handle("desktop_close_window", { sessionId: "sess-self", windowId: "0x3" }));
+  assert.equal(humanClose.closed, "0x3");
+  const doneFocus = parseToolJson(await handle("desktop_focus", { sessionId: "sess-self", windowId: "0x4" }));
+  assert.equal(doneFocus.focused, "0x4");
+});
+
+test("window ownership maps process group and ancestry to a session", (t) => {
+  const root = tempDir(t);
+  const ledger = createLedgerStore({ dir: path.join(root, "ledger") });
+  const sessionsRoot = path.join(root, "sessions");
+  const stat = readProcessStat(process.pid);
+  if (!stat) return;
+  ledger.write(makeSessionRecord("sess-other", { pgids: [stat.pgrp] }));
+  const adapter = createDesktopSessionAdapter({ driver: null, ledger, sessionsRoot });
+  assert.equal(
+    adapter.classifyWindowOwner({ sessionId: "sess-self", pid: process.pid }),
+    "other_session",
+  );
+  ledger.write(makeSessionRecord("sess-self", { pgids: [stat.pgrp] }));
+  assert.equal(
+    adapter.classifyWindowOwner({ sessionId: "sess-self", pid: process.pid }),
+    "self",
+  );
+  assert.equal(adapter.classifyWindowOwner({ sessionId: "sess-self", pid: 999999 }), "none");
 });
 
 test("desktop tool errors propagate control_locked, stale_ref and unsupported_capability", async (t) => {

@@ -445,7 +445,7 @@ impl X11Overlay {
         if self.argb {
             // 32-bit ARGB visual expects premultiplied BGRA in LSB-first byte
             // order (the common X11 ARGB layout).
-            for pixel in rgba.chunks_exact(4) {
+            for pixel in rgba.as_chunks::<4>().0 {
                 let alpha = pixel[3] as u32;
                 let r = (pixel[0] as u32 * alpha / 255) as u8;
                 let g = (pixel[1] as u32 * alpha / 255) as u8;
@@ -458,11 +458,11 @@ impl X11Overlay {
             }
         } else if self.lsb_order {
             // 24-bit root visual with 32bpp ZPixmap typically stores BGRX.
-            for pixel in rgba.chunks_exact(4) {
+            for pixel in rgba.as_chunks::<4>().0 {
                 output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0]);
             }
         } else {
-            for pixel in rgba.chunks_exact(4) {
+            for pixel in rgba.as_chunks::<4>().0 {
                 output.extend_from_slice(&[0, pixel[0], pixel[1], pixel[2]]);
             }
         }

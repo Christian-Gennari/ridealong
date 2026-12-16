@@ -51,8 +51,8 @@ pub fn compute_dirty_tiles(
     } else {
         tile_size as usize
     };
-    let tiles_x = (w + tile - 1) / tile;
-    let tiles_y = (h + tile - 1) / tile;
+    let tiles_x = w.div_ceil(tile);
+    let tiles_y = h.div_ceil(tile);
     let mut diffs = Vec::new();
 
     for tile_y in 0..tiles_y {

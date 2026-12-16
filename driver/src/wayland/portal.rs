@@ -209,9 +209,7 @@ pub fn probe_portal() -> PortalProbe {
         screen_cast_version,
         remote_desktop_version,
         connect_to_eis: remote_desktop && remote_desktop_version >= 2,
-        error: if errors.is_empty() {
-            None
-        } else if available {
+        error: if errors.is_empty() || available {
             None
         } else {
             Some(errors.join("; "))

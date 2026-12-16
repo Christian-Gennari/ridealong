@@ -61,7 +61,7 @@ fn escape_keycodes(conn: &RustConnection) -> Result<HashSet<u32>, String> {
     let per_keycode = reply.keysyms_per_keycode.max(1) as usize;
     let mut codes = HashSet::new();
     for (index, chunk) in reply.keysyms.chunks(per_keycode).enumerate() {
-        if chunk.iter().any(|&keysym| keysym == KEYSYM_ESCAPE_X11) {
+        if chunk.contains(&KEYSYM_ESCAPE_X11) {
             let keycode = min_keycode.wrapping_add(index as u8) as u32;
             if keycode <= max_keycode as u32 {
                 codes.insert(keycode);
