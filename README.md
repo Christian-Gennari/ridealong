@@ -283,6 +283,11 @@ node scripts/smoke.mjs
 # Live end-to-end checks against a running instance: session cleanup, window
 # isolation, clipboard restore, browser tabs, Unicode typing, Stop and resume
 node scripts/e2e-live.mjs        # RIDEALONG_NAME / RIDEALONG_PORT pick the instance
+
+# Linux host takeover end-to-end on a virtual X11 display (Xvfb, xfwm4
+# compositing, xfce4-panel, xfce4-terminal, xdotool, ImageMagick; release driver built)
+RIDEALONG_E2E_DISPLAY=:142 RIDEALONG_E2E_PORT=16191 \
+  RIDEALONG_E2E_CONFIG_DIR=/tmp/ridealong-host-e2e/config node scripts/e2e-host.mjs
 ```
 
 To test a local build alongside your main Ridealong install without affecting it, use a named instance with dedicated ports:

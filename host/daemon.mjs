@@ -6,7 +6,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopClient } from "../desktop/client.mjs";
 import {
   HOST_DEFAULTS,
@@ -20,6 +20,7 @@ import { ensureHostToken, loadHostConfig, normalizeHostConfig, probeHostEnvironm
 import { createHostSessionAdapter } from "./containment.mjs";
 import { createSystemdContainment } from "./systemd.mjs";
 import { createHostViewerBridge } from "./viewer-bridge.mjs";
+import { createHostFramePusher } from "./frame-pusher.mjs";
 import { normalizePresenceMode } from "../shared/desktop-protocol.mjs";
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -92,6 +93,9 @@ export function createHostDaemon(options = {}) {
   if (options.uinputEnabled !== undefined) overrides.uinputEnabled = Boolean(options.uinputEnabled);
   const config = normalizeHostConfig({ ...loaded, ...overrides });
   const presence = normalizePresenceMode(env.RIDEALONG_PRESENCE ?? config.presence, { hostMode: true });
+  const startViewer = options.viewer !== false;
+  const viewerScript = options.viewerScript
+    || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "viewer", "server.mjs");
 
   const bindHost = config.bindHost || REQUIRED_LOOPBACK_HOST;
   const desiredPort = parsePort(options.port ?? config.port, HOST_DEFAULTS.port);
@@ -143,7 +147,14 @@ export function createHostDaemon(options = {}) {
   let started = false;
   let stopped = false;
   let httpServer = null;
+  let internalServer = null;
+  let internalPort = null;
   let unixServer = null;
+  let viewerChild = null;
+  let viewerPublicPort = null;
+  let viewerSpawning = null;
+  let viewerRestartTimer = null;
+  let framePusher = null;
   let driverChild = null;
   let actualPort = null;
   let capabilities = null;
@@ -176,7 +187,15 @@ export function createHostDaemon(options = {}) {
     }
     broadcast(type, { ...status, ...extra, state: status.state });
     if (type !== HOST_EVENTS.STATE) broadcast(HOST_EVENTS.STATE, status);
+    if (type === HOST_EVENTS.PANIC) {
+      activeLease = null;
+    }
     if (type === HOST_EVENTS.HUMAN_ACTIVE) {
+      // Rotate the lease so a stale token cannot be replayed after hand-back.
+      if (activeLease) {
+        activeLease = crypto.randomBytes(16).toString("hex");
+        leaseGeneration += 1;
+      }
       try {
         const res = driver?.leaseRevoke?.({ reason: event?.reason || "human_active" });
         if (res && typeof res.catch === "function") res.catch(() => {});
@@ -200,7 +219,9 @@ export function createHostDaemon(options = {}) {
 
   const getInfo = () => {
     const address = httpServer && typeof httpServer.address === "function" ? httpServer.address() : null;
-    const port = address && typeof address === "object" ? address.port : actualPort;
+    const port = startViewer
+      ? (viewerPublicPort ?? desiredPort)
+      : (address && typeof address === "object" ? address.port : actualPort);
     const urlHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
     return {
       ok: true,
@@ -209,6 +230,7 @@ export function createHostDaemon(options = {}) {
       port,
       url: `http://${urlHost}:${port}`,
       daemonSock,
+      ...(internalPort !== null ? { internalPort } : {}),
       state: bridge.getStatus().state,
       token,
     };
@@ -258,7 +280,7 @@ export function createHostDaemon(options = {}) {
   const spawnDriverChild = () => {
     if (driverInjected || options.spawnDriver === false || driverChild) return;
     try {
-      const child = spawn(desktopBin, ["serve", "--host-mode"], {
+      const child = spawn(desktopBin, ["serve", "--host-mode", "--socket", desktopSock], {
         env: {
           ...process.env,
           ...(options.driverEnv || {}),
@@ -307,6 +329,186 @@ export function createHostDaemon(options = {}) {
         try { child.kill("SIGKILL"); } catch { /* ignore */ }
         finish();
       }, 1500);
+      timer.unref?.();
+      child.once("exit", finish);
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        finish();
+      }
+    });
+  };
+
+  const closeServer = async (server) => {
+    if (!server) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 800);
+      timer.unref?.();
+      try {
+        server.close(done);
+      } catch {
+        done();
+      }
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    });
+  };
+
+  const scheduleViewerRestart = () => {
+    if (stopped || !startViewer || viewerRestartTimer) return;
+    viewerRestartTimer = setTimeout(() => {
+      viewerRestartTimer = null;
+      if (stopped) return;
+      spawnViewerChild().catch((err) => {
+        logger?.warn?.(`ridealong host: viewer restart failed: ${err?.message || err}`);
+        scheduleViewerRestart();
+      });
+    }, 1000);
+    viewerRestartTimer.unref?.();
+  };
+
+  const spawnViewerChild = () => {
+    if (viewerSpawning) return viewerSpawning;
+    if (viewerChild && viewerChild.exitCode === null && viewerChild.signalCode === null) {
+      return Promise.resolve(viewerPublicPort ?? desiredPort);
+    }
+    if (!startViewer) {
+      viewerSpawning = Promise.resolve(null);
+      viewerSpawning.finally(() => { viewerSpawning = null; });
+      return viewerSpawning;
+    }
+    const urlHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
+    const publicUrl = `http://${urlHost}:${desiredPort}`;
+    viewerSpawning = new Promise((resolve, reject) => {
+      let settled = false;
+      let stderr = "";
+      let child;
+      try {
+        child = spawn(process.execPath, [viewerScript], {
+          env: {
+            ...process.env,
+            ...(options.viewerEnv || {}),
+            HOST_MODE: "1",
+            RIDEALONG_MODE: "host",
+            VIEWER_HOST: bindHost,
+            VIEWER_PORT: String(desiredPort),
+            VIEWER_TOKEN: token,
+            ALLOWED_HOSTS: (config.allowHosts || []).join(","),
+            VIEWER_URL: `${publicUrl}/?token=${encodeURIComponent(token)}`,
+            RIDEALONG_DESKTOP_SOCK: desktopSock,
+            RIDEALONG_PRESENCE: presence,
+            RIDEALONG_STRICTNESS: config.strictness,
+            RIDEALONG_LEDGER_DIR: ledgerDir,
+            RIDEALONG_SESSIONS_DIR: sessionsRoot,
+            RIDEALONG_FILES: options.sharedFiles ?? env.RIDEALONG_FILES ?? "",
+            RIDEALONG_HOST_INTERNAL_URL: `http://127.0.0.1:${internalPort}`,
+            RIDEALONG_HOST_INTERNAL_TOKEN: token,
+            RIDEALONG_HOST_TOKEN: token,
+            RIDEALONG_HOST_URL: publicUrl,
+          },
+          shell: false,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      viewerChild = child;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        if (viewerChild === child) viewerChild = null;
+        reject(new Error(`viewer did not start within 8000ms${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+      }, 8000);
+      timer.unref?.();
+      const finishReady = (port) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        viewerPublicPort = Number.isInteger(port) && port > 0 ? port : desiredPort;
+        resolve(viewerPublicPort);
+      };
+      let stdoutBuffer = "";
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        stdoutBuffer += chunk;
+        let index;
+        while ((index = stdoutBuffer.indexOf("\n")) !== -1) {
+          const line = stdoutBuffer.slice(0, index).trim();
+          stdoutBuffer = stdoutBuffer.slice(index + 1);
+          if (!line) continue;
+          const match = /viewer on http:\/\/[^:\s]+:(\d+)/.exec(line);
+          if (match) finishReady(Number(match[1]));
+        }
+      });
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk) => {
+        if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+      });
+      child.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (viewerChild === child) viewerChild = null;
+          reject(new Error(`failed to start viewer: ${err?.message || err}`));
+          return;
+        }
+        logger?.warn?.(`ridealong host: viewer process error: ${err?.message || err}`);
+      });
+      child.once("exit", (code, signal) => {
+        if (viewerChild === child) viewerChild = null;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(
+            `viewer exited before listening (${signal ? `signal ${signal}` : `code ${code}`})`
+            + (stderr.trim() ? `: ${stderr.trim()}` : ""),
+          ));
+          return;
+        }
+        if (!stopped) {
+          logger?.warn?.(
+            `ridealong host: viewer exited (${signal ? `signal ${signal}` : `code ${code}`})`
+            + (stderr.trim() ? `: ${stderr.trim()}` : ""),
+          );
+          viewerPublicPort = null;
+          scheduleViewerRestart();
+        }
+      });
+    });
+    viewerSpawning.finally(() => {
+      viewerSpawning = null;
+    }).catch(() => {});
+    return viewerSpawning;
+  };
+
+  const stopViewerChild = async () => {
+    if (viewerRestartTimer) clearTimeout(viewerRestartTimer);
+    viewerRestartTimer = null;
+    const child = viewerChild;
+    viewerChild = null;
+    viewerPublicPort = null;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        finish();
+      }, 1800);
       timer.unref?.();
       child.once("exit", finish);
       try {
@@ -520,13 +722,56 @@ export function createHostDaemon(options = {}) {
       mode: "host",
       state: status.state,
       humanActive: status.humanActive,
+      humanReason: status.humanReason,
+      humanSince: status.humanSince,
       panicActive: status.panicActive,
+      panicReason: status.panicReason,
+      panicAt: status.panicAt,
+      strictness: status.strictness,
       sessions: activeSessions.length,
       closingSessions: closingIds.size,
       cleanupIncidents,
       capabilities,
       status,
+      leaseToken: activeLease,
     };
+  };
+
+  const resumeHost = async (reason) => {
+    const hadLease = Boolean(activeLease);
+    if (hadLease) {
+      activeLease = crypto.randomBytes(16).toString("hex");
+      leaseGeneration += 1;
+    }
+    let status;
+    if (hadLease) {
+      status = bridge.acquireControl({ resume: true });
+    } else {
+      status = bridge.resume({ reason });
+    }
+    // The driver keeps its own human/panic lock; clear it explicitly before
+    // unlocking its lease, then set the current lease token.
+    try {
+      if (driver && typeof driver.clearHumanActive === "function") {
+        await driver.clearHumanActive({ ...(activeLease ? { leaseToken: activeLease } : {}), clearPanic: true });
+      } else if (driver && typeof driver.request === "function") {
+        await driver.request("clear_human_active", { ...(activeLease ? { leaseToken: activeLease } : {}), clearPanic: true });
+      }
+    } catch (err) {
+      logger?.warn?.(`ridealong host: clear_human_active on resume failed: ${err?.message || err}`);
+    }
+    if (activeLease) {
+      try {
+        if (driver && typeof driver.leaseSet === "function") {
+          await driver.leaseSet({ leaseToken: activeLease, generation: leaseGeneration });
+        } else if (driver && typeof driver.request === "function") {
+          await driver.request("lease_set", { leaseToken: activeLease, generation: leaseGeneration });
+        }
+      } catch (err) {
+        logger?.warn?.(`ridealong host: lease_set on resume failed: ${err?.message || err}`);
+      }
+    }
+    return status;
   };
 
   const handleHttpRequest = async (req, res) => {
@@ -553,13 +798,31 @@ export function createHostDaemon(options = {}) {
         sendJson(res, 200, getHealth());
         return;
       }
+      if (pathname === "/api/human-active" && method === "POST") {
+        const body = await readJsonBody(req);
+        const active = body.active === true || body.active === "true" || body.active === 1;
+        const reason = typeof body.reason === "string" && body.reason ? body.reason : "human_input";
+        try {
+          if (active) {
+            bridge.handleEvent({ type: HOST_EVENTS.HUMAN_ACTIVE, reason, timestampMs: Date.now() });
+          } else {
+            await resumeHost(reason);
+          }
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err?.code || "error", message: err?.message || String(err) });
+          return;
+        }
+        const current = bridge.getStatus();
+        sendJson(res, 200, { ok: true, mode: "host", ...current, status: current, leaseToken: activeLease });
+        return;
+      }
       if (pathname === "/api/capabilities" && method === "GET") {
         sendJson(res, 200, { ok: true, mode: "host", capabilities });
         return;
       }
       if (pathname === "/api/host/status" && method === "GET") {
         const status = bridge.getStatus();
-        sendJson(res, 200, { ok: true, mode: "host", status });
+        sendJson(res, 200, { ok: true, mode: "host", status, leaseToken: activeLease });
         return;
       }
       if (pathname === "/api/events" && method === "GET") {
@@ -633,6 +896,7 @@ export function createHostDaemon(options = {}) {
           ok: true,
           state: status.state,
           status,
+          leaseToken: activeLease,
           releasedKeys: Array.isArray(releaseResult?.releasedKeys) ? releaseResult.releasedKeys : [],
           releasedButtons: Array.isArray(releaseResult?.releasedButtons) ? releaseResult.releasedButtons : [],
         });
@@ -641,20 +905,8 @@ export function createHostDaemon(options = {}) {
       if (pathname === "/api/control/resume" && method === "POST") {
         const body = await readJsonBody(req);
         const reason = typeof body.reason === "string" && body.reason ? body.reason : "human_resume";
-        let status;
-        if (activeLease) {
-          try {
-            if (driver && typeof driver.leaseSet === "function") {
-              await driver.leaseSet({ leaseToken: activeLease, generation: leaseGeneration });
-            }
-          } catch (err) {
-            logger?.warn?.(`ridealong host: lease_set on resume failed: ${err?.message || err}`);
-          }
-          status = bridge.acquireControl({ resume: true });
-        } else {
-          status = bridge.resume({ reason });
-        }
-        sendJson(res, 200, { ok: true, state: status.state, status });
+        const status = await resumeHost(reason);
+        sendJson(res, 200, { ok: true, state: status.state, status, leaseToken: activeLease });
         return;
       }
       if (pathname === "/api/panic" && method === "POST") {
@@ -670,6 +922,7 @@ export function createHostDaemon(options = {}) {
         sendJson(res, 200, {
           ok: true,
           status: result.status || bridge.getStatus(),
+          leaseToken: activeLease,
           releasedKeys: Array.isArray(result.releasedKeys) ? result.releasedKeys : [],
           releasedButtons: Array.isArray(result.releasedButtons) ? result.releasedButtons : [],
         });
@@ -723,61 +976,150 @@ export function createHostDaemon(options = {}) {
     heartbeatTimer = null;
   };
 
+  const listenOn = (server, port, host) => new Promise((resolve, reject) => {
+    let listening = false;
+    const onError = (err) => {
+      if (!listening) {
+        server.off("listening", onListening);
+        reject(err);
+      } else {
+        logger?.warn?.(`ridealong host: server error: ${err?.message || err}`);
+      }
+    };
+    const onListening = () => {
+      listening = true;
+      server.off("error", onError);
+      server.on("error", (err) => logger?.warn?.(`ridealong host: server error: ${err?.message || err}`));
+      const address = server.address();
+      resolve(address && typeof address === "object" ? address.port : port);
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+
   const start = async () => {
     if (started) return getInfo();
     if (stopped) throw new Error("host daemon has already stopped");
 
-    try {
-      if (sessionAdapter && typeof sessionAdapter.sweepStaleSessions === "function") {
-        lastSweep = await sessionAdapter.sweepStaleSessions({ activeSessionIds: [] });
-      }
-    } catch (err) {
-      logger?.warn?.(`ridealong host: startup sweep failed: ${err?.message || err}`);
-    }
-
-    spawnDriverChild();
-    await refreshCapabilities();
-    await startUnixServer();
-
-    await new Promise((resolve, reject) => {
-      const server = http.createServer((req, res) => {
+    // Claim the public port first: a second daemon must fail here, before it
+    // sweeps sessions, replaces sockets or starts a driver of its own.
+    if (startViewer) {
+      internalServer = http.createServer((req, res) => {
         void handleHttpRequest(req, res);
       });
-      httpServer = server;
-      server.once("error", (err) => {
-        if (!started) {
-          httpServer = null;
-          reject(err);
-        } else {
-          logger?.warn?.(`ridealong host: server error: ${err?.message || err}`);
-        }
+      try {
+        internalPort = await listenOn(internalServer, parsePort(options.internalPort ?? 0, 0), REQUIRED_LOOPBACK_HOST);
+      } catch (err) {
+        internalServer = null;
+        throw err;
+      }
+      try {
+        await spawnViewerChild();
+      } catch (err) {
+        await closeServer(internalServer).catch(() => {});
+        internalServer = null;
+        internalPort = null;
+        await stopViewerChild().catch(() => {});
+        throw err;
+      }
+    } else {
+      httpServer = http.createServer((req, res) => {
+        void handleHttpRequest(req, res);
       });
-      server.listen(desiredPort, bindHost, () => {
-        const address = server.address();
-        actualPort = address && typeof address === "object" ? address.port : desiredPort;
-        started = true;
-        if (options.startBridge !== false) {
-          bridge.startPolling?.();
+      try {
+        actualPort = await listenOn(httpServer, desiredPort, bindHost);
+      } catch (err) {
+        httpServer = null;
+        throw err;
+      }
+    }
+
+    try {
+      try {
+        if (sessionAdapter && typeof sessionAdapter.sweepStaleSessions === "function") {
+          lastSweep = await sessionAdapter.sweepStaleSessions({ activeSessionIds: [] });
         }
-        startHeartbeat();
-        resolve();
+      } catch (err) {
+        logger?.warn?.(`ridealong host: startup sweep failed: ${err?.message || err}`);
+      }
+
+      spawnDriverChild();
+      if (driverChild) {
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          await refreshCapabilities();
+          if (capabilities?.driver) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } else {
+        await refreshCapabilities();
+      }
+      await startUnixServer();
+    } catch (err) {
+      // Leave nothing behind when start fails: no driver, no viewer, no port.
+      await stopDriverChild().catch(() => {});
+      await stopViewerChild().catch(() => {});
+      if (unixServer) {
+        const server = unixServer;
+        unixServer = null;
+        await closeServer(server).catch(() => {});
+        try { fs.unlinkSync(daemonSock); } catch { /* ignore */ }
+      }
+      if (httpServer) {
+        const server = httpServer;
+        httpServer = null;
+        await closeServer(server).catch(() => {});
+      }
+      if (internalServer) {
+        const server = internalServer;
+        internalServer = null;
+        internalPort = null;
+        await closeServer(server).catch(() => {});
+      }
+      throw err;
+    }
+
+    started = true;
+    if (options.startBridge !== false) {
+      bridge.startPolling?.();
+    }
+    if (startViewer && options.startStreaming !== false) {
+      const publicPort = viewerPublicPort ?? desiredPort;
+      framePusher = createHostFramePusher({
+        url: `ws://127.0.0.1:${publicPort}/host-stream?token=${encodeURIComponent(token)}`,
+        logger,
       });
-    });
+      framePusher.start();
+      bridge.startStreaming?.({
+        fps: options.frameFps ?? HOST_DEFAULTS.frameFps,
+        onFrame: (envelope) => {
+          try { framePusher?.send(envelope); } catch { /* frame push never stops the daemon */ }
+        },
+      });
+    }
+    startHeartbeat();
     return getInfo();
   };
 
   const stop = async () => {
     if (stopped) return;
     stopped = true;
+    if (viewerRestartTimer) clearTimeout(viewerRestartTimer);
+    viewerRestartTimer = null;
     try {
       bridge.stopPolling?.();
       bridge.stopStreaming?.();
     } catch { /* ignore */ }
+    try {
+      framePusher?.stop();
+    } catch { /* ignore */ }
+    framePusher = null;
     stopHeartbeat();
     for (const res of [...sseClients]) {
       try { res.end(); } catch { /* ignore */ }
     }
     sseClients.clear();
+    await stopViewerChild().catch(() => {});
 
     let records = [];
     try {
@@ -805,29 +1147,23 @@ export function createHostDaemon(options = {}) {
     if (httpServer) {
       const server = httpServer;
       httpServer = null;
-      await new Promise((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-        server.closeIdleConnections?.();
-        server.closeAllConnections?.();
-      });
+      await closeServer(server).catch(() => {});
+    }
+    if (internalServer) {
+      const server = internalServer;
+      internalServer = null;
+      internalPort = null;
+      await closeServer(server).catch(() => {});
     }
     if (unixServer) {
       const server = unixServer;
       unixServer = null;
-      await new Promise((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-      });
-      try { fs.unlinkSync(daemonSock); } catch { /* ignore */ }
+      await closeServer(server).catch(() => {});
     }
+    try { fs.unlinkSync(daemonSock); } catch { /* ignore */ }
     await stopDriverChild();
+    try { fs.unlinkSync(desktopSock); } catch { /* ignore */ }
+    try { fs.unlinkSync(daemonSock); } catch { /* ignore */ }
     try { bridge.destroy?.(); } catch { /* ignore */ }
     try { driver?.close?.(); } catch { /* ignore */ }
   };

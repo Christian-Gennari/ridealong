@@ -4,7 +4,8 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 
 use super::{
     connection_error, event_type_button_press, event_type_button_release,
-    event_type_key_press, event_type_key_release, event_type_motion_notify, X11Backend,
+    event_type_key_press, event_type_key_release, event_type_motion_notify,
+    raw_input::InjectedInputKind, X11Backend,
 };
 use crate::session::DriverError;
 
@@ -41,6 +42,11 @@ pub const KEYSYM_MENU: u32 = 0xff67;
 
 impl X11Backend {
     fn fake_input(&mut self, event_type: u8, detail: u8, x: i16, y: i16) -> Result<(), DriverError> {
+        match InjectedInputKind::from_event_type(event_type) {
+            Some(InjectedInputKind::Motion) => self.injection_tracker.record_motion(x, y),
+            Some(kind) => self.injection_tracker.record(kind, detail as u32),
+            None => {}
+        }
         self.conn
             .xtest_fake_input(event_type, detail, 0, self.root, x, y, 0)
             .map_err(|error| connection_error("XTest fake input", error))?

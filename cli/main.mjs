@@ -424,6 +424,8 @@ const mcp = async (it, args) => {
       RIDEALONG_MODE: "host",
       RIDEALONG_PRESENCE: normalizePresenceMode(process.env.RIDEALONG_PRESENCE ?? hostConfig.presence, { hostMode: true }),
     };
+    // The policy tier the human chose in host.json applies to agents too.
+    if (!env.RIDEALONG_STRICTNESS && hostConfig.strictness) env.RIDEALONG_STRICTNESS = hostConfig.strictness;
     if (!env.RIDEALONG_HOST_URL && !env.VIEWER_URL) env.RIDEALONG_HOST_URL = `http://127.0.0.1:${hostConfig.port || 6086}`;
     if (hostConfig.token && !env.RIDEALONG_HOST_TOKEN) env.RIDEALONG_HOST_TOKEN = hostConfig.token;
     if (hostConfig.token && !env.VIEWER_TOKEN) env.VIEWER_TOKEN = hostConfig.token;

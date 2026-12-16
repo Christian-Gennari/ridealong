@@ -29,7 +29,7 @@ const SERVE_USAGE: &str = "Usage:
   ridealong-desktop serve [--socket <path>] [--display <display>] [--backend auto|x11|wayland|macos|windows] [--host-mode] [--evdev-monitor]
 
 Options:
-  --socket <path>     Unix socket path (default /tmp/ridealong/desktop.sock).
+  --socket <path>     Unix socket path (default $RIDEALONG_DESKTOP_SOCK, else /tmp/ridealong/desktop.sock).
   --display <display> X11 display (default $DISPLAY or :99).
   --backend <name>    Backend selection: auto, x11, wayland, macos or windows (default auto).
   --host-mode         Enable host takeover mode defaults and physical input monitoring.
@@ -179,7 +179,11 @@ fn parse_init_args(args: &[String]) -> Result<ParsedAction, String> {
 }
 
 fn parse_serve_args(args: &[String]) -> Result<ParsedAction, String> {
-    let mut socket = PathBuf::from("/tmp/ridealong/desktop.sock");
+    let mut socket = env::var("RIDEALONG_DESKTOP_SOCK")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/ridealong/desktop.sock"));
     let mut display = env::var("DISPLAY").unwrap_or_else(|_| ":99".to_string());
     let mut backend = "auto".to_string();
     let mut host_mode = false;

@@ -558,8 +558,13 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
     }
 
     if options.host_mode && backend != "wayland" {
+        let injections = {
+            let x11 = lock_x11(&shared);
+            x11.injection_tracker()
+        };
         match RawInputMonitor::start(
             &options.display,
+            injections,
             Arc::clone(&shared.panic),
             Arc::clone(&shared.sessions),
             Arc::clone(&release_callback),

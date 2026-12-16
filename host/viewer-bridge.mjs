@@ -63,6 +63,7 @@ export function createHostViewerBridge({
   let polling = false;
   let eventsPollDisabled = false;
   let humanStatusDisabled = false;
+  let lastEventSeq = 0;
   const warned = new Set();
 
   let frameSeq = 0;
@@ -180,9 +181,14 @@ export function createHostViewerBridge({
     const drag = Boolean(res.drag ?? res.dragging ?? false);
     const rawTs = res.lastActivityAt ?? res.lastActivityMs ?? res.timestampMs;
     const timestampMs = Number.isFinite(Number(rawTs)) ? Number(rawTs) : null;
+    const panicActive = Boolean(res.panicActive ?? res.panic_active);
+    const panicReasonValue = res.panicReason ?? res.panic_reason;
+    const panicReason = typeof panicReasonValue === "string" ? panicReasonValue : "";
     return {
       active,
       reason,
+      panicActive,
+      panicReason,
       hold: { drag, keys, buttons },
       timestampMs,
     };
@@ -216,7 +222,7 @@ export function createHostViewerBridge({
     const rawTs = Number(event.timestampMs ?? event.at ?? event.timeMs);
     const timestampMs = Number.isFinite(rawTs) ? rawTs : Date.now();
 
-    if (type.includes("panic")) {
+    if (type === "double_esc" || (type.includes("panic") && type !== "manual_panic")) {
       const reason = event.reason || event.message || type || "panic";
       void triggerPanic(reason);
       return getStatus();
@@ -240,7 +246,7 @@ export function createHostViewerBridge({
     try {
       if (!eventsPollDisabled && driver) {
         try {
-          const eventsRes = await callDriver(["eventsPoll", "events_poll"], {});
+          const eventsRes = await callDriver(["eventsPoll", "events_poll"], { sinceSeq: lastEventSeq });
           if (eventsRes) {
             const list = Array.isArray(eventsRes)
               ? eventsRes
@@ -249,7 +255,13 @@ export function createHostViewerBridge({
                 : eventsRes.event
                   ? [eventsRes.event]
                   : [];
-            for (const ev of list) handleEvent(ev);
+            for (const ev of list) {
+              const seq = Number(ev?.seq);
+              if (Number.isFinite(seq) && seq > lastEventSeq) lastEventSeq = seq;
+              handleEvent(ev);
+            }
+            const lastSeq = Number(eventsRes?.status?.lastSeq ?? eventsRes?.lastSeq);
+            if (Number.isFinite(lastSeq) && lastSeq > lastEventSeq) lastEventSeq = lastSeq;
           }
         } catch (err) {
           if (isMethodUnsupportedError(err)) eventsPollDisabled = true;
@@ -267,7 +279,9 @@ export function createHostViewerBridge({
             if (info.timestampMs !== null) {
               lastHumanActivityAt = Math.max(lastHumanActivityAt ?? 0, info.timestampMs);
             }
-            if (info.active && !panicActive && state !== HOST_STATE.PANIC) {
+            if (info.panicActive && !panicActive && state !== HOST_STATE.PANIC) {
+              void triggerPanic(info.panicReason || "double_escape");
+            } else if (info.active && !panicActive && state !== HOST_STATE.PANIC) {
               enterHumanActive(info.reason || "physical_input", {
                 timestampMs: info.timestampMs ?? Date.now(),
               });

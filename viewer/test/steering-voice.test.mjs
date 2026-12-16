@@ -33,7 +33,7 @@ const start = async (env = {}) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-p4-"));
   const child = spawn(process.execPath, [SERVER], {
     env: {
-      PATH: process.env.PATH,
+      PATH: process.env.PATH, RIDEALONG_LEDGER_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-ledger-")),
       VIEWER_PORT: String(port),
       VNC_PORT: "1",
       CDP_PORT: "1",

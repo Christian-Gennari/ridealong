@@ -51,6 +51,15 @@ for (let i = 0; i < rawArgv.length; i += 1) {
   }
   argv.push(arg);
 }
+// Host-only modules: the container image ships no host/ folder, so load them
+// only when this server runs in host mode.
+const { createHostSessionAdapter, createSystemdContainment, loadHostConfig } = HOST_MODE
+  ? {
+    ...(await import("../host/containment.mjs")),
+    ...(await import("../host/systemd.mjs")),
+    ...(await import("../host/config.mjs")),
+  }
+  : {};
 const split = argv.indexOf("--");
 const hasChildCmd = split >= 0 && split < argv.length - 1;
 if (!HOST_MODE && !hasChildCmd) {
@@ -1191,6 +1200,7 @@ let desktopClient = null;
 let desktopAdapter = null;
 let desktopHandler = null;
 let desktopUsed = false;
+let lastPolicyApp = "";
 const ensureDesktop = () => {
   if (desktopClient) return;
   desktopClient = createDesktopClient({
@@ -1199,11 +1209,29 @@ const ensureDesktop = () => {
   const ledger = HOST_MODE && !process.env.RIDEALONG_LEDGER_DIR
     ? createLedgerStore({ dir: HOST_PATHS.ledgerDir })
     : createLedgerStore();
-  desktopAdapter = createDesktopSessionAdapter({
-    driver: desktopClient,
-    ledger,
-    sessionsRoot: process.env.RIDEALONG_SESSIONS_DIR || (HOST_MODE ? HOST_PATHS.sessionsDir : "/tmp/ridealong/sessions"),
-  });
+  const sessionsRoot = process.env.RIDEALONG_SESSIONS_DIR || (HOST_MODE ? HOST_PATHS.sessionsDir : "/tmp/ridealong/sessions");
+  if (HOST_MODE) {
+    // Host launches run in transient systemd user slices so teardown can stop
+    // the whole cgroup tree (including double-forked children) through the
+    // daemon's host session adapter and cleanup endpoint.
+    let unsafeNoSystemd = false;
+    try { unsafeNoSystemd = Boolean(loadHostConfig({ env: process.env }).unsafeNoSystemd); } catch { /* defaults */ }
+    desktopAdapter = createHostSessionAdapter({
+      driver: desktopClient,
+      ledger,
+      systemd: createSystemdContainment({ unsafeNoSystemd, logger: console }),
+      sessionsRoot,
+      sharedFiles: process.env.RIDEALONG_FILES,
+      display: process.env.DISPLAY || "",
+      dbusAddress: process.env.DBUS_SESSION_BUS_ADDRESS,
+    });
+  } else {
+    desktopAdapter = createDesktopSessionAdapter({
+      driver: desktopClient,
+      ledger,
+      sessionsRoot,
+    });
+  }
   desktopHandler = createDesktopToolHandler({
     driver: desktopClient,
     adapter: desktopAdapter,
@@ -1252,6 +1280,39 @@ const ensureDesktop = () => {
       }
     },
   });
+};
+
+// Which app the policy approval is scoped to. Explicit args.app wins; in host
+// mode ask the driver for the active window so a click in a terminal shares
+// the launch approval for that terminal in strict mode.
+const activePolicyApp = async (args) => {
+  if (typeof args?.app === "string" && args.app.trim()) return args.app.trim();
+  if (!HOST_MODE) return undefined;
+  try {
+    ensureDesktop();
+    if (desktopClient && typeof desktopClient.windows === "function") {
+      const list = await desktopClient.windows({}, { timeoutMs: 1200 });
+      const windows = Array.isArray(list?.windows) ? list.windows : [];
+      const activeId = list?.activeWindowId;
+      const sid = sessionId;
+      let chosen = windows.find((win) => win?.focused === true)
+        ?? windows.find((win) => activeId !== undefined && activeId !== null && String(win?.id) === String(activeId));
+      if (!chosen && sid && desktopAdapter && typeof desktopAdapter.classifyWindowOwner === "function") {
+        chosen = windows.find((win) => {
+          try { return desktopAdapter.classifyWindowOwner({ sessionId: sid, pid: win?.pid }) === "self"; }
+          catch { return false; }
+        });
+      }
+      const app = typeof chosen?.wmClass === "string" && chosen.wmClass.trim()
+        ? chosen.wmClass.trim()
+        : (typeof chosen?.title === "string" ? chosen.title.trim() : "");
+      if (app) {
+        lastPolicyApp = app;
+        return app;
+      }
+    }
+  } catch { /* fall back to the last app seen in this session */ }
+  return lastPolicyApp || undefined;
 };
 
 // The viewer can return the current control lease from /api/gate. Older viewers
@@ -1574,7 +1635,7 @@ const desktopErrorText = (err) => {
   return code ? `${code}: ${message}` : message;
 };
 
-const requestPolicyApproval = async (evalResult, { name, args }) => {
+const requestPolicyApproval = async (evalResult, { name, args, app }) => {
   const sid = await (session ?? register());
   const limit = Math.max(1000, HANDOVER_MINUTES * 60000);
   const cap = Date.now() + limit * QUEUE_CAP;
@@ -1591,7 +1652,8 @@ const requestPolicyApproval = async (evalResult, { name, args }) => {
     classes: evalResult.classes,
     signature: evalResult.signature,
     tool: name,
-    app: typeof args?.app === "string" ? args.app : "",
+    app: typeof app === "string" && app ? app : (typeof args?.app === "string" ? args.app : ""),
+    ...(evalResult.approvalScope === "session" ? { scope: "session" } : {}),
     minutes: HANDOVER_MINUTES,
   };
   const post = async () => viewer("/api/turn", { body });
@@ -1637,18 +1699,18 @@ const ACTION_POLICY_TOOLS = Object.freeze({
   wait: "desktop_wait",
 });
 
-const checkPolicyDecision = async (evalResult, { sid, name, args }) => {
+const checkPolicyDecision = async (evalResult, { sid, name, args, app }) => {
   if (evalResult.decision === "deny") {
     return `policy_denied: ${evalResult.reason}`;
   }
   if (evalResult.decision === "pause") {
-    const answer = await requestPolicyApproval(evalResult, { name, args });
+    const answer = await requestPolicyApproval(evalResult, { name, args, app });
     const decision = String(answer?.decision || "").toLowerCase();
     if (decision === "allow" || decision === "allow_session") {
       policyEngine.recordApproval({
         sessionId: sid ?? "",
         signature: evalResult.signature,
-        scope: decision === "allow_session" ? "session" : "ttl",
+        scope: decision === "allow_session" || evalResult.approvalScope === "session" ? "session" : "ttl",
       });
       return null;
     }
@@ -1678,14 +1740,16 @@ const handleDesktopToolCall = async (msg, args) => {
     const tutoring = Boolean(sid && isTutoringSession(sid));
     if (name === "desktop_actions") {
       const actions = Array.isArray(args?.actions) ? args.actions : [];
+      const sharedApp = await activePolicyApp(args);
       for (const action of actions) {
         const type = typeof action?.type === "string" ? action.type : "";
         const policyTool = ACTION_POLICY_TOOLS[type] ?? "desktop_actions";
+        const actionApp = typeof action?.app === "string" && action.app.trim() ? action.app.trim() : sharedApp;
         const evalResult = await policyEngine.evaluate({
           sessionId: sid ?? "",
           tool: policyTool,
           args: action,
-          app: typeof args?.app === "string" ? args.app : (typeof action?.app === "string" ? action.app : undefined),
+          app: actionApp,
           windowTitle: typeof args?.windowTitle === "string" ? args.windowTitle : "",
           mode: HOST_MODE ? "host" : "container",
           isMutating: type !== "wait",
@@ -1696,23 +1760,25 @@ const handleDesktopToolCall = async (msg, args) => {
           name: "desktop_actions",
           args: {
             ...action,
-            ...(typeof args?.app === "string" ? { app: args.app } : {}),
+            ...(actionApp ? { app: actionApp } : {}),
           },
+          app: actionApp,
         });
         if (refused) return replyError(msg, refused);
       }
     } else {
+      const policyApp = await activePolicyApp(args);
       const evalResult = await policyEngine.evaluate({
         sessionId: sid ?? "",
         tool: name,
         args,
-        app: args?.app,
+        app: policyApp,
         windowTitle: typeof args?.windowTitle === "string" ? args.windowTitle : "",
         mode: HOST_MODE ? "host" : "container",
         isMutating: true,
         tutoring,
       });
-      const refused = await checkPolicyDecision(evalResult, { sid, name, args });
+      const refused = await checkPolicyDecision(evalResult, { sid, name, args, app: policyApp });
       if (refused) return replyError(msg, refused);
     }
   }
@@ -1725,6 +1791,7 @@ const handleDesktopToolCall = async (msg, args) => {
   const leaseToken = desktopLeaseToken;
   try {
     const result = hostContent(await desktopHandler(name, callArgs, { sessionId: sid, leaseToken }));
+    if (name === "desktop_launch" && typeof args?.app === "string" && args.app.trim()) lastPolicyApp = args.app.trim();
     if (name !== "ridealong_steer") await appendPendingSteering(result);
     toClient(withNotice({ jsonrpc: "2.0", id: msg.id, result }));
   } catch (err) {

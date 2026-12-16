@@ -45,6 +45,9 @@ const LONG_POLL_MS = 25000;
 
 const MODES = new Set(["auto", "watch", "control"]);
 const HOST_MODE = process.env.HOST_MODE === "1" || process.env.RIDEALONG_MODE === "host";
+const HOST_INTERNAL_URL = String(process.env.RIDEALONG_HOST_INTERNAL_URL || "").replace(/\/+$/, "");
+const HOST_INTERNAL_TOKEN = process.env.RIDEALONG_HOST_INTERNAL_TOKEN || process.env.VIEWER_TOKEN || "";
+const HOST_WIRED = HOST_MODE && Boolean(HOST_INTERNAL_URL);
 const PRESENCE = normalizePresenceMode(process.env.RIDEALONG_PRESENCE, { hostMode: HOST_MODE });
 const strictnessFile = (() => {
   if (process.env.RIDEALONG_STRICTNESS_FILE) return process.env.RIDEALONG_STRICTNESS_FILE;
@@ -404,6 +407,22 @@ const cleanupDesktopResources = async (sessionId) => {
 const runSessionTeardown = async (session, { closeItsTab }) => {
   let verified = true;
   try {
+    if (HOST_WIRED) {
+      try {
+        const result = await hostDaemonRequest("/api/session/cleanup", {
+          method: "POST",
+          body: { sessionId: session.id, termMs: 1500 },
+          timeoutMs: 10000,
+        });
+        if (result && result.verified === false) {
+          verified = false;
+          recordIncident(session, "host daemon session cleanup was not verified");
+        }
+      } catch (err) {
+        verified = false;
+        recordIncident(session, `host daemon session cleanup failed: ${err?.message || err}`);
+      }
+    }
     await cleanupDesktopResources(session.id);
     if (closeItsTab) {
       const deadline = Date.now() + CLOSE_DEADLINE_MS;
@@ -581,6 +600,7 @@ const driverPanic = (reason) => {
 };
 let driverResume = Promise.resolve();
 const syncDriverLease = () => {
+  if (HOST_WIRED) return;
   driverResume
     .then(() => driverCall("leaseSet", { leaseToken, ownerSessionId: followed, locked: !canAct() || pauseActive() }))
     .catch(() => {});
@@ -596,6 +616,7 @@ const pauseFields = () => ({
   state: state.panicActive ? "panic" : state.humanActive ? "human_active" : state.mode === "control" ? "agent_control" : "watch",
 });
 const clearHumanPause = () => {
+  if (HOST_WIRED) return false;
   const changed = state.humanActive || state.panicActive;
   state.humanActive = false;
   state.humanReason = "";
@@ -692,6 +713,145 @@ const log = (who, text, extra) => {
   state.activity.length = Math.min(state.activity.length, ACTIVITY_LIMIT);
 };
 
+// --- Wired host daemon: the daemon bridge is the single source of truth for
+// human-active, panic and the desktop input lease. The viewer mirrors its
+// status over SSE and forwards every host-state mutation to it.
+let hostBridgeStatus = null;
+let hostLeaseToken = null;
+let hostSyncReq = null;
+let hostSyncRetry = null;
+
+const hostDaemonRequest = async (route, { method = "GET", body, timeoutMs = 2500 } = {}) => {
+  const res = await fetch(`${HOST_INTERNAL_URL}${route}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${HOST_INTERNAL_TOKEN}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  let payload = null;
+  try { payload = await res.json(); } catch { payload = null; }
+  if (!res.ok) {
+    const err = new Error(payload?.message || payload?.error || `host daemon: ${res.status}`);
+    err.status = res.status;
+    err.payload = payload;
+    throw err;
+  }
+  return payload ?? {};
+};
+
+const applyHostStatus = (payload) => {
+  if (!payload || typeof payload !== "object") return false;
+  const nested = payload.status && typeof payload.status === "object" ? payload.status : null;
+  const data = nested ? { ...nested, ...payload } : payload;
+  if (Object.prototype.hasOwnProperty.call(data, "leaseToken") && !nested) {
+    hostLeaseToken = typeof data.leaseToken === "string" && data.leaseToken ? data.leaseToken : null;
+  }
+  if (nested && Object.prototype.hasOwnProperty.call(payload, "leaseToken")) {
+    hostLeaseToken = typeof payload.leaseToken === "string" && payload.leaseToken ? payload.leaseToken : null;
+  }
+  const hasHuman = typeof data.humanActive === "boolean";
+  const hasPanic = typeof data.panicActive === "boolean";
+  if (!hasHuman && !hasPanic) return false;
+  const beforeHuman = state.humanActive;
+  const beforePanic = state.panicActive;
+  if (hasHuman) {
+    state.humanActive = data.humanActive === true;
+    state.humanReason = state.humanActive ? (typeof data.humanReason === "string" && data.humanReason ? data.humanReason : "Physical input detected") : "";
+    state.humanSince = state.humanActive
+      ? (Number.isFinite(Number(data.humanSince)) ? Number(data.humanSince) : (state.humanSince ?? Date.now()))
+      : null;
+  }
+  if (hasPanic) {
+    state.panicActive = data.panicActive === true;
+    state.panicReason = state.panicActive ? (typeof data.panicReason === "string" ? data.panicReason : "") : "";
+    state.panicAt = state.panicActive
+      ? (Number.isFinite(Number(data.panicAt)) ? Number(data.panicAt) : (state.panicAt ?? Date.now()))
+      : null;
+  }
+  hostBridgeStatus = { ...(hostBridgeStatus || {}), ...(nested || data) };
+  if (!beforePanic && state.panicActive) {
+    log("You", state.panicReason ? `Pressed Stop: ${clip(state.panicReason, 60)}` : "Pressed Stop", { panic: true });
+  } else if (!beforeHuman && state.humanActive) {
+    log("You", state.humanReason ? `Took over the desktop: ${clip(state.humanReason, 60)}` : "Took over the desktop");
+  }
+  return beforeHuman !== state.humanActive || beforePanic !== state.panicActive;
+};
+
+const refreshHostStatus = async () => {
+  if (!HOST_WIRED) return false;
+  try {
+    const res = await hostDaemonRequest("/api/host/status", { timeoutMs: 1200 });
+    return applyHostStatus({ ...(res?.status || {}), ...(Object.prototype.hasOwnProperty.call(res || {}, "leaseToken") ? { leaseToken: res.leaseToken } : {}) });
+  } catch {
+    return false;
+  }
+};
+
+const startHostSync = () => {
+  if (!HOST_WIRED || hostSyncReq) return;
+  let target;
+  try { target = new URL(`${HOST_INTERNAL_URL}/api/events`); } catch { return; }
+  const req = http.get({
+    hostname: target.hostname,
+    port: target.port,
+    path: `${target.pathname}${target.search}`,
+    headers: { Authorization: `Bearer ${HOST_INTERNAL_TOKEN}`, Accept: "text/event-stream" },
+  }, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume();
+      hostSyncReq = null;
+      scheduleHostSync();
+      return;
+    }
+    res.setEncoding("utf8");
+    let buffer = "";
+    res.on("data", (chunk) => {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const dataLines = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        if (!dataLines.length) continue;
+        try {
+          const parsed = JSON.parse(dataLines.join("\n"));
+          if (applyHostStatus(parsed)) publish();
+        } catch { /* ignore malformed event */ }
+      }
+    });
+    const drop = () => {
+      if (hostSyncReq === req) hostSyncReq = null;
+      scheduleHostSync();
+    };
+    res.on("end", drop);
+    res.on("close", drop);
+    res.on("error", () => {});
+  });
+  req.on("error", () => {
+    if (hostSyncReq === req) hostSyncReq = null;
+    scheduleHostSync();
+  });
+  hostSyncReq = req;
+  req.end();
+};
+
+const scheduleHostSync = () => {
+  if (!HOST_WIRED || hostSyncRetry) return;
+  hostSyncRetry = setTimeout(() => {
+    hostSyncRetry = null;
+    void refreshHostStatus().then((changed) => { if (changed) publish(); }).catch(() => {});
+    startHostSync();
+  }, 1000);
+  hostSyncRetry.unref?.();
+};
+
 // Waits for the next state change, or the long-poll limit.
 const nextChange = () => new Promise((resolve) => {
   const timer = setTimeout(resolve, LONG_POLL_MS);
@@ -732,9 +892,11 @@ const sameOrigin = (req) => {
 
 const authorised = (req, url) => {
   if (!TOKEN) return true;
+  const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
   return cookies(req).ridealong === TOKEN
     || url.searchParams.get("token") === TOKEN
-    || req.headers["x-ridealong-token"] === TOKEN;
+    || req.headers["x-ridealong-token"] === TOKEN
+    || (Boolean(bearer) && bearer[1].trim() === TOKEN);
 };
 
 const json = (res, status, body) => {
@@ -798,11 +960,13 @@ const pushEndpoint = (value) => {
 
 const pushTurn = (turn) => {
   const approval = turn.kind === "approval" || turn.kind === "approve";
-  const where = turn.host || turn.app || "";
+  const where = turn.app || turn.host || "";
   const payload = JSON.stringify({
     title: approval ? `Allow ${turn.agent}?` : `Your turn: ${turn.agent}`,
     body: approval
-      ? (turn.host ? `${turn.agent} wants to click and type on ${turn.host}.` : `${turn.agent} wants to run ${turn.actionClass ?? "an action"}${where ? ` in ${where}` : ""}.`)
+      ? (turn.actionClass
+        ? `${turn.agent} wants to run ${turn.actionClass}${where ? ` in ${where}` : ""}.`
+        : `${turn.agent} wants to act in ${where || "the desktop"}.`)
       : turn.reason,
   });
   for (const subscription of pushState.subscriptions) {
@@ -835,10 +999,10 @@ const api = {
     const ping = setInterval(() => res.write(": ping\n\n"), 20000);
     req.on("close", () => { clearInterval(ping); streams.delete(res); });
   },
-  "GET /api/health": (req, res) => {
+  "GET /api/health": async (req, res) => {
     const all = [...sessions.values()];
     const closingSessions = all.filter((x) => isClosing(x)).length;
-    json(res, braveDown() ? 503 : 200, {
+    const localHealth = {
       version: process.env.RIDEALONG_VERSION || "dev",
       sessions: all.length - closingSessions,
       closingSessions,
@@ -855,7 +1019,90 @@ const api = {
       mode: state.mode,
       voice: { ...state.voice },
       pendingSteeringCount: steeringTotalCount(),
+    };
+    if (HOST_WIRED) {
+      let daemonHealth = null;
+      try {
+        daemonHealth = await hostDaemonRequest("/api/health", { timeoutMs: 1200 });
+        applyHostStatus(daemonHealth);
+      } catch { daemonHealth = null; }
+      if (daemonHealth) {
+        const status = daemonHealth.status && typeof daemonHealth.status === "object" ? daemonHealth.status : null;
+        return json(res, 200, {
+          ...localHealth,
+          ok: true,
+          state: typeof daemonHealth.state === "string" ? daemonHealth.state : (status?.state ?? localHealth.state),
+          humanActive: daemonHealth.humanActive === true,
+          humanReason: daemonHealth.humanReason || status?.humanReason || "",
+          panicActive: daemonHealth.panicActive === true,
+          panicReason: daemonHealth.panicReason || status?.panicReason || "",
+          sessions: Number.isFinite(Number(daemonHealth.sessions)) ? Number(daemonHealth.sessions) : localHealth.sessions,
+          closingSessions: Number.isFinite(Number(daemonHealth.closingSessions)) ? Number(daemonHealth.closingSessions) : localHealth.closingSessions,
+          cleanupIncidents: Number.isFinite(Number(daemonHealth.cleanupIncidents)) ? Number(daemonHealth.cleanupIncidents) : localHealth.cleanupIncidents,
+          capabilities: daemonHealth.capabilities ?? null,
+          status: status ?? null,
+          leaseToken: Object.prototype.hasOwnProperty.call(daemonHealth, "leaseToken") ? daemonHealth.leaseToken : hostLeaseToken,
+          hostMode: true,
+          presence: PRESENCE,
+        });
+      }
+    }
+    json(res, braveDown() ? 503 : 200, localHealth);
+  },
+  "GET /api/capabilities": async (req, res) => {
+    if (HOST_WIRED) {
+      try {
+        return json(res, 200, await hostDaemonRequest("/api/capabilities"));
+      } catch (err) {
+        return json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+      }
+    }
+    json(res, 200, { ok: true, mode: HOST_MODE ? "host" : "container", capabilities: { mode: HOST_MODE ? "host" : "container", presence: PRESENCE } });
+  },
+  "GET /api/host/status": async (req, res) => {
+    if (!HOST_WIRED) {
+      return json(res, 200, { ok: true, mode: HOST_MODE ? "host" : "container", status: { ...pauseFields(), strictness: state.strictness } });
+    }
+    try {
+      const data = await hostDaemonRequest("/api/host/status");
+      applyHostStatus(data);
+      json(res, 200, data);
+    } catch (err) {
+      json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+    }
+  },
+  "POST /api/session/cleanup": async (req, res) => {
+    if (!HOST_WIRED) return json(res, 400, { ok: false, error: "not_host_mode" });
+    const body = await readBody(req, 64 * 1024);
+    try {
+      const data = await hostDaemonRequest("/api/session/cleanup", { method: "POST", body, timeoutMs: 10000 });
+      json(res, 200, data);
+    } catch (err) {
+      json(res, err?.status || 502, err?.payload || { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+    }
+  },
+  "GET /api/host/events": (req, res) => {
+    if (!HOST_WIRED) return json(res, 404, { error: "not_found" });
+    let target;
+    try { target = new URL(`${HOST_INTERNAL_URL}/api/events`); } catch { return json(res, 502, { error: "daemon_unavailable" }); }
+    const upstream = http.get({
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      headers: { Authorization: `Bearer ${HOST_INTERNAL_TOKEN}`, Accept: "text/event-stream" },
+    }, (up) => {
+      res.writeHead(up.statusCode || 200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      up.pipe(res);
+      up.on("error", () => res.end());
     });
+    upstream.on("error", () => { if (!res.headersSent) json(res, 502, { error: "daemon_unavailable" }); else res.end(); });
+    req.on("close", () => { try { upstream.destroy(); } catch { /* ignore */ } });
+    upstream.end();
   },
   "POST /api/brave/restart": (req, res) => {
     if (!braveDown()) return json(res, 409, { error: "Brave is responding" });
@@ -975,6 +1222,15 @@ const api = {
   },
   "GET /api/gate": async (req, res, url) => {
     const session = url.searchParams.get("session");
+    if (HOST_WIRED) {
+      await refreshHostStatus();
+      const currentLease = () => hostLeaseToken;
+      if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken: currentLease(), strictness: state.strictness, ...pauseFields() });
+      if (held(session)) await nextChange();
+      await refreshHostStatus();
+      if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken: currentLease(), strictness: state.strictness, ...pauseFields() });
+      return json(res, 200, { go: !held(session), leaseToken: currentLease(), strictness: state.strictness, ...pauseFields() });
+    }
     if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, strictness: state.strictness, ...pauseFields() });
     if (held(session)) await nextChange();
     if (pauseActive()) return json(res, 200, { go: false, locked: true, leaseToken, strictness: state.strictness, ...pauseFields() });
@@ -982,6 +1238,17 @@ const api = {
   },
   "POST /api/control/lease": async (req, res) => {
     const { sessionId } = await readBody(req);
+    if (HOST_WIRED) {
+      try {
+        const data = await hostDaemonRequest("/api/control/lease", { method: "POST", body: { sessionId }, timeoutMs: 1500 });
+        applyHostStatus(data);
+        if (typeof data.leaseToken === "string" && data.leaseToken) hostLeaseToken = data.leaseToken;
+        publish();
+        return json(res, 200, { ok: true, leaseToken: hostLeaseToken, ownerSessionId: sessionId || followed, locked: false });
+      } catch (err) {
+        return json(res, err?.status || 502, err?.payload || { ok: false, error: "control_blocked", message: err?.message || String(err) });
+      }
+    }
     const resumed = clearHumanPause();
     if (held(sessionId)) return json(res, 409, { ok: false, locked: true });
     if (resumed) {
@@ -995,18 +1262,31 @@ const api = {
     const reasonText = clip(reason, 140);
     state.mode = "watch";
     leaseToken = crypto.randomUUID();
-    state.panicActive = true;
-    state.panicReason = reasonText;
-    state.panicAt = Date.now();
     clearAllSteering();
     state.voice.capturing = false;
     state.voice.speaking = false;
     state.voice.active = false;
+    const stoppedAt = Date.now();
     const stopped = state.turns.splice(0);
     for (const turn of stopped) {
       answered.set(turn.id, true);
-      turnAnswers.set(turn.id, { decision: "stop", blocked: true, at: state.panicAt });
+      turnAnswers.set(turn.id, { decision: "stop", blocked: true, at: stoppedAt });
     }
+    if (HOST_WIRED) {
+      let result = null;
+      try {
+        result = await hostDaemonRequest("/api/panic", { method: "POST", body: { reason: reasonText } });
+      } catch (err) {
+        return json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+      }
+      applyHostStatus(result?.status || result);
+      log("You", reasonText ? `Pressed Stop: ${clip(reasonText, 60)}` : "Pressed Stop", { panic: true });
+      publish();
+      return json(res, 200, { ok: true, mode: state.mode, panicActive: true, reason: state.panicReason || reasonText });
+    }
+    state.panicActive = true;
+    state.panicReason = reasonText;
+    state.panicAt = Date.now();
     log("You", reasonText ? `Pressed Stop: ${clip(reasonText, 60)}` : "Pressed Stop", { panic: true });
     driverPanic(reasonText).catch(() => {});
     syncDriverLease();
@@ -1017,6 +1297,20 @@ const api = {
     const body = await readBody(req);
     const active = body?.active === true || body?.active === "true" || body?.active === 1;
     const reasonText = clip(body?.reason, 140);
+    if (HOST_WIRED) {
+      let result;
+      try {
+        result = active
+          ? await hostDaemonRequest("/api/human-active", { method: "POST", body: { active: true, reason: reasonText || "physical_input" } })
+          : await hostDaemonRequest("/api/control/resume", { method: "POST", body: { reason: reasonText || "handed back" } });
+      } catch (err) {
+        return json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+      }
+      applyHostStatus(result);
+      if (!active) log("You", "Handed back control");
+      publish();
+      return json(res, 200, { ok: true, mode: state.mode, ...pauseFields() });
+    }
     if (active) {
       const wasActive = state.humanActive;
       state.humanActive = true;
@@ -1039,10 +1333,42 @@ const api = {
     const { reason } = await readBody(req);
     leaseToken = crypto.randomUUID();
     state.mode = "control";
+    if (HOST_WIRED) {
+      try {
+        const data = await hostDaemonRequest("/api/control/revoke", { method: "POST", body: { reason } });
+        applyHostStatus(data);
+      } catch (err) {
+        return json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+      }
+      log("You", reason ? `Revoked control: ${clip(reason, 60)}` : "Took control");
+      publish();
+      return json(res, 200, { ok: true, leaseToken: hostLeaseToken, state: pauseFields().state });
+    }
     log("You", reason ? `Revoked control: ${clip(reason, 60)}` : "Took control");
     driverCall("leaseRevoke", { reason }).catch(() => {});
     publish();
     json(res, 200, { ok: true, leaseToken });
+  },
+  "POST /api/control/resume": async (req, res) => {
+    const { reason } = await readBody(req);
+    if (HOST_WIRED) {
+      let data;
+      try {
+        data = await hostDaemonRequest("/api/control/resume", { method: "POST", body: { reason } });
+      } catch (err) {
+        return json(res, err?.status || 502, { ok: false, error: "daemon_unavailable", message: err?.message || String(err) });
+      }
+      const wasPaused = state.humanActive || state.panicActive;
+      applyHostStatus(data);
+      if (wasPaused) log("You", "Handed back control");
+      publish();
+      return json(res, 200, { ok: true, state: data?.state || pauseFields().state, status: data?.status || null, leaseToken: hostLeaseToken, ...pauseFields() });
+    }
+    const resumed = clearHumanPause();
+    if (resumed) log("You", "Handed back control");
+    syncDriverLease();
+    publish();
+    json(res, 200, { ok: true, state: pauseFields().state, status: { ...pauseFields() } });
   },
   "POST /api/session": async (req, res) => {
     const { agent, label: wanted, text, target } = await readBody(req);
@@ -1201,6 +1527,7 @@ const api = {
       ...(body?.tool ? { tool: clip(body.tool, 80) } : {}),
       ...(body?.app ? { app: clip(body.app, 120) } : {}),
       ...(body?.actionClass ? { actionClass: clip(body.actionClass, 60) } : {}),
+      ...(body?.scope ? { scope: clip(body.scope, 20) } : {}),
       ...(classes.length ? { classes } : {}),
     };
     state.turns.push(turn);
@@ -1330,6 +1657,27 @@ const api = {
   "POST /api/mode": async (req, res) => {
     const { mode } = await readBody(req);
     if (!MODES.has(mode)) return json(res, 400, { error: "unknown mode" });
+    const previous = state.mode;
+    if (HOST_WIRED) {
+      state.mode = mode;
+      if (mode !== previous) {
+        if (mode === "control") {
+          try {
+            const data = await hostDaemonRequest("/api/control/revoke", { method: "POST", body: { reason: "viewer_control" } });
+            applyHostStatus(data);
+          } catch { /* mode change still applies locally */ }
+          log("You", "Took control");
+        } else if (previous === "control") {
+          try {
+            const data = await hostDaemonRequest("/api/control/resume", { method: "POST", body: { reason: "viewer_release" } });
+            applyHostStatus(data);
+          } catch { /* mode change still applies locally */ }
+          log("You", "Released control");
+        }
+      }
+      publish();
+      return json(res, 200, {});
+    }
     if (mode !== state.mode && mode === "control") log("You", "Took control");
     if (mode !== state.mode && state.mode === "control") log("You", "Released control");
     state.mode = mode;
@@ -1597,4 +1945,12 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-server.listen(PORT, HOST, () => console.log(`viewer on http://${HOST}:${PORT}`));
+if (HOST_WIRED) {
+  void refreshHostStatus().then((changed) => { if (changed) publish(); }).catch(() => {});
+  startHostSync();
+}
+server.listen(PORT, HOST, () => {
+  const address = server.address();
+  const actualPort = address && typeof address === "object" ? address.port : PORT;
+  console.log(`viewer on http://${HOST}:${actualPort}`);
+});

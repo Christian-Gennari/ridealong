@@ -16,7 +16,7 @@ const start = async (port, env = {}) => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-state-"));
   const child = spawn(process.execPath, [SERVER], {
     env: {
-      PATH: process.env.PATH,
+      PATH: process.env.PATH, RIDEALONG_LEDGER_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-ledger-")),
       VIEWER_PORT: String(port),
       VNC_PORT: "1",
       CDP_PORT: "1",
@@ -149,7 +149,7 @@ test("Needs you queue orders turns across sessions, keeps metadata and accepts a
   const t1 = await a.call("/api/turn", {
     session: s1,
     kind: "approve",
-    reason: "Policy tier \"strict\" pauses destructive_command actions in Terminal; approval is required.",
+    reason: "Wants to run a command that deletes or overwrites data in Terminal. Strict mode asks you first.",
     actionClass: "destructive_command",
     classes: ["destructive_command", "filesystem_delete"],
     signature: "desktop_type|destructive_command|terminal|any|any|payload:abc",
@@ -177,7 +177,7 @@ test("Needs you queue orders turns across sessions, keeps metadata and accepts a
   assert.equal(first.actionClass, "destructive_command");
   assert.deepEqual(first.classes, ["destructive_command", "filesystem_delete"]);
   assert.ok(typeof first.createdAt === "number" && first.createdAt > 0);
-  assert.match(first.reason, /destructive_command/);
+  assert.match(first.reason, /deletes or overwrites data/);
   const second = queue.needsYou[1];
   assert.deepEqual(
     [second.sessionId, second.sessionLabel, second.kind, second.reason, second.tool, second.app, second.actionClass],

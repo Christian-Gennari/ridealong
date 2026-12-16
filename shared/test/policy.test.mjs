@@ -404,7 +404,7 @@ test("tier differentiation: standard, careful and strict pause sets", async () =
   assert.equal((await strict.evaluate(benignClick())).decision, "allow");
   assert.equal((await strict.evaluate(hostBenign)).decision, "pause");
   const strictHost = await strict.evaluate(hostBenign);
-  assert.ok(strictHost.reason.includes("host-mode mutating"));
+  assert.ok(strictHost.reason.includes("click or type on your computer"));
 
   // Strict pauses broad desktop_launch even when no specific action class matches.
   const launchCalc = {
@@ -415,7 +415,7 @@ test("tier differentiation: standard, careful and strict pause sets", async () =
   };
   const strictLaunch = await strict.evaluate(launchCalc);
   assert.equal(strictLaunch.decision, "pause");
-  assert.ok(strictLaunch.reason.includes("broad app launches"));
+  assert.ok(strictLaunch.reason.includes("open an app"));
   assert.equal((await standard.evaluate(launchCalc)).decision, "allow");
   assert.equal((await careful.evaluate(launchCalc)).decision, "allow");
 
@@ -423,6 +423,78 @@ test("tier differentiation: standard, careful and strict pause sets", async () =
   for (const ctx of [sendClick(), deleteContext(), packageContext(), privilegedContext(), overwriteContext(), clipboardContext()]) {
     assert.equal((await strict.evaluate(ctx)).decision, "pause");
   }
+});
+
+test("strict host approvals are scoped per app for the session (not every click)", async () => {
+  const engine = createPolicyEngine({ strictness: "strict", mode: "host" });
+  const launch = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_launch",
+    args: { app: "xfce4-terminal", args: ["--disable-server"] },
+    app: "xfce4-terminal",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.equal(launch.decision, "pause");
+  assert.equal(launch.approvalScope, "session");
+  assert.equal(launch.appScoped, true);
+  assert.equal(launch.signature, "host_app|xfce4-terminal");
+
+  const clickSameApp = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_click",
+    args: { x: 20, y: 30 },
+    app: "Xfce4-terminal",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.equal(clickSameApp.decision, "pause");
+  assert.equal(clickSameApp.signature, launch.signature, "click in the approved app shares the launch approval key");
+
+  const typeSameApp = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_type",
+    args: { text: "echo host ok" },
+    app: "xfce4-terminal",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.equal(typeSameApp.signature, launch.signature);
+
+  const otherApp = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_click",
+    args: { x: 20, y: 30 },
+    app: "Calculator",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.notEqual(otherApp.signature, launch.signature);
+
+  // One allow-session approval covers subsequent ordinary actions in that app.
+  engine.recordApproval({ sessionId: "sess-host", signature: launch.signature, scope: "session" });
+  const cachedClick = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_click",
+    args: { x: 20, y: 30 },
+    app: "xfce4-terminal",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.equal(cachedClick.decision, "allow");
+  assert.equal(cachedClick.cached, true);
+
+  // A consequential command class still pauses on its own signature.
+  const destructive = await engine.evaluate({
+    sessionId: "sess-host",
+    tool: "desktop_type",
+    args: { text: "rm -rf /" },
+    app: "xfce4-terminal",
+    mode: "host",
+    isMutating: true,
+  });
+  assert.equal(destructive.decision, "pause");
+  assert.notEqual(destructive.signature, launch.signature);
 });
 
 test("engine validates strictness and can switch tiers at runtime", async () => {

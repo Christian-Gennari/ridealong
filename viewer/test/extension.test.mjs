@@ -1,5 +1,7 @@
 // Runs the cursor extension's background worker against the real server,
 // with a fake Brave behind the chrome API it uses.
+import path from "node:path";
+import os from "node:os";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -14,7 +16,7 @@ after(() => running.forEach((c) => c.kill()));
 
 const start = async (port, agentStartMs = 0) => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { PATH: process.env.PATH, VIEWER_PORT: String(port), VNC_PORT: "1", CDP_PORT: "1", AGENT_START_MS: String(agentStartMs), AGENT_TAB_MS: "0" },
+    env: { PATH: process.env.PATH, RIDEALONG_LEDGER_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ridealong-viewer-ledger-")), VIEWER_PORT: String(port), VNC_PORT: "1", CDP_PORT: "1", AGENT_START_MS: String(agentStartMs), AGENT_TAB_MS: "0" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   running.push(child);
