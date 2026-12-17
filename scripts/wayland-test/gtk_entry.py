@@ -11,7 +11,8 @@ import sys
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
 
 
 def main():
@@ -50,6 +51,25 @@ def main():
     def on_click(_widget):
         with open(outfile + ".click", "a") as handle:
             handle.write("button clicked\n")
+
+    # Pointer event log, so a failed click in the e2e shows what GTK saw.
+    interesting = {
+        Gdk.EventType.BUTTON_PRESS: "press",
+        Gdk.EventType.BUTTON_RELEASE: "release",
+        Gdk.EventType.ENTER_NOTIFY: "enter",
+        Gdk.EventType.LEAVE_NOTIFY: "leave",
+    }
+
+    def log_event(widget, event):
+        kind = interesting.get(event.type)
+        if kind:
+            ok, x, y = event.get_coords()
+            with open(outfile + ".events", "a") as handle:
+                handle.write(f"{widget.get_name()} {kind} {x:.0f},{y:.0f}\n")
+        return False
+
+    for widget in (window, button):
+        widget.connect("event", log_event)
 
     entry.connect("changed", write_state)
     entry.connect("activate", on_activate)

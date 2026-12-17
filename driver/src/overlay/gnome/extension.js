@@ -39,6 +39,35 @@ function parseColor(value, alpha = 1.0) {
     return [r, g, b, a * alpha];
 }
 
+// One-line caption pill, centred horizontally, bottom edge at `bottom`.
+// Width and baseline come from the real text extents so the text is centred
+// both ways whatever the font.
+function drawCaptionPill(cr, text, width, bottom, [r, g, b], alpha) {
+    let caption = String(text);
+    if (caption.length > 80) caption = `${caption.slice(0, 79)}\u2026`;
+    cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
+    cr.setFontSize(14);
+    // GJS Cairo has textExtents but no fontExtents: measure a reference
+    // string with an ascender and a descender for a stable baseline.
+    const ref = cr.textExtents('Hg');
+    const textW = cr.textExtents(caption).xAdvance;
+    const padX = 16;
+    const pillH = Math.ceil(ref.height) + 16;
+    const pillW = Math.min(width - 32, textW + padX * 2);
+    const x = Math.round((width - pillW) / 2);
+    const y = Math.round(bottom - pillH);
+    roundRect(cr, x, y, pillW, pillH, pillH / 2);
+    cr.setSourceRGBA(0.06, 0.09, 0.16, 0.9 * alpha);
+    cr.fillPreserve();
+    cr.setSourceRGBA(r, g, b, alpha);
+    cr.setLineWidth(2);
+    cr.stroke();
+    cr.setSourceRGBA(0.96, 0.97, 0.98, alpha);
+    cr.moveTo(x + Math.max(padX, (pillW - textW) / 2), y + pillH / 2 - (ref.yBearing + ref.height / 2));
+    cr.showText(caption);
+    cr.newPath();
+}
+
 function roundRect(cr, x, y, width, height, radius) {
     const r = Math.max(0, Math.min(radius, width / 2, height / 2));
     cr.newSubPath();
@@ -137,24 +166,7 @@ const AnnotationLayer = GObject.registerClass({
         }
         const agent = String(presence.agent ?? 'Agent');
         const label = String(presence.label ?? 'Working');
-        const caption = `${agent}: ${label}`;
-        cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
-        const fontSize = 15;
-        cr.setFontSize(fontSize);
-        const pillW = Math.min(width - 32, caption.length * fontSize * 0.68 + 24);
-        const pillH = fontSize + 18;
-        const x = (width - pillW) / 2;
-        const y = height - pillH - 66;
-        roundRect(cr, x, y, pillW, pillH, pillH / 2);
-        cr.setSourceRGBA(0.06, 0.09, 0.16, 0.92 * alpha);
-        cr.fillPreserve();
-        cr.setSourceRGBA(0.22, 0.74, 0.97, alpha);
-        cr.setLineWidth(2);
-        cr.stroke();
-        cr.setSourceRGBA(0.96, 0.97, 0.98, alpha);
-        cr.setFontSize(fontSize);
-        cr.moveTo(x + 12, y + 18);
-        cr.showText(caption.slice(0, 80));
+        drawCaptionPill(cr, `${agent} \u00b7 ${label}`, width, height - 66, [0.22, 0.74, 0.97], alpha);
     }
 
     _drawAnnotation(cr, annotation, width, height) {
@@ -233,24 +245,8 @@ const AnnotationLayer = GObject.registerClass({
         const caption = mode === 'normal' || !mode
             ? String(status.text)
             : `${mode.toUpperCase()} - ${status.text}`;
-        cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
-        const fontSize = 15;
-        cr.setFontSize(fontSize);
-        const pillW = Math.min(width - 32, caption.length * fontSize * 0.68 + 24);
-        const pillH = fontSize + 18;
-        const x = (width - pillW) / 2;
-        const y = height - pillH - 24;
-        roundRect(cr, x, y, pillW, pillH, pillH / 2);
-        cr.setSourceRGBA(0.06, 0.09, 0.16, 0.92);
-        cr.fillPreserve();
         const [r, g, b] = parseColor(mode === 'tutoring' ? '#c4b5fd' : mode === 'paused' ? '#fbbf24' : '#38bdf8');
-        cr.setSourceRGBA(r, g, b, 1);
-        cr.setLineWidth(2);
-        cr.stroke();
-        cr.setSourceRGBA(0.96, 0.97, 0.98, 1);
-        cr.setFontSize(fontSize);
-        cr.moveTo(x + 12, y + 18);
-        cr.showText(caption.slice(0, 80));
+        drawCaptionPill(cr, caption, width, height - 24, [r, g, b], 1);
     }
 });
 

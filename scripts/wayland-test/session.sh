@@ -76,11 +76,32 @@ for _ in $(seq 1 120); do
   fi
   sleep 0.2
 done
-sleep 0.5
 # Headless GNOME Shell starts in the overview. Hide it so the virtual monitor
-# shows the normal desktop like a logged-in user session.
-gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
-  --method org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive '<false>' >/dev/null 2>&1 || true
+# shows the normal desktop like a logged-in user session. Wait for the shell
+# and its start-up animation first: hiding the overview mid-animation can
+# leave a shell pointer grab, so the keyboard reaches apps but the pointer
+# does not.
+for _ in $(seq 1 100); do
+  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.gnome.Shell 2>/dev/null | grep -q true && break
+  sleep 0.1
+done
+sleep 2
+overview_active() {
+  gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive 2>/dev/null | grep -q true
+}
+for _ in $(seq 1 20); do
+  gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive '<false>' >/dev/null 2>&1 || true
+  sleep 0.5
+  overview_active || break
+done
+if overview_active; then
+  echo "GNOME Shell overview did not close" >&2
+  exit 1
+fi
+sleep 1
 
 for _ in $(seq 1 60); do
   sock=$(ls /tmp/.X11-unix/ 2>/dev/null | grep '^X' | head -1)

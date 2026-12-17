@@ -611,6 +611,17 @@ async function main() {
   );
 
   // Pointer click into the fullscreen app's entry (entry bounds 24,54 600x34).
+  // The pointer must reach the app window (GTK logs an enter event) before
+  // the click checks below, so a shell-side pointer grab fails here clearly.
+  const pointerEnter = await c1.call("desktop_move", { x: 300, y: 71 });
+  const entered = await waitFor(
+    () => fs.existsSync(`${output1}.events`) && /enter/.test(fs.readFileSync(`${output1}.events`, "utf8")),
+    3000,
+    "pointer enter event in the Wayland app",
+  ).then(() => true, () => false);
+  check("desktop_move pointer reaches the Wayland app window (enter event)", !pointerEnter.isError && entered, {
+    err: pointerEnter.isError && pointerEnter.j,
+  });
   const clickEntry = await c1.call("desktop_click", { x: 300, y: 71 });
   check("desktop_click reaches the Wayland app (pointer button)", !clickEntry.isError, { ms: clickEntry.ms, err: clickEntry.isError && clickEntry.j });
   await sleep(250);
@@ -657,10 +668,11 @@ async function main() {
       "button click sidecar file",
     ).catch(() => false);
     const clicked = fs.existsSync(`${output1}.click`) ? fs.readFileSync(`${output1}.click`, "utf8") : "";
+    const pointerEvents = fs.existsSync(`${output1}.events`) ? fs.readFileSync(`${output1}.events`, "utf8").trim().split("\n").slice(-8) : [];
     check(
       "desktop_click by snapshot ref reaches the Wayland button",
       !clickButton.isError && /button clicked/.test(clicked),
-      { clicked, result: clickButton.j, err: clickButton.isError && clickButton.j },
+      { pointerEvents, clicked, result: clickButton.j, err: clickButton.isError && clickButton.j },
     );
   }
 

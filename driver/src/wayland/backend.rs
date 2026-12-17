@@ -231,6 +231,14 @@ impl WaylandSession {
         let y = y.clamp(0, self.height.saturating_sub(1) as i32) as f64;
         self.portal
             .notify_pointer_motion_absolute(self.node_id, x, y)
+            .map_err(portal_error_to_driver)?;
+        // Mutter does not always pick the surface under the pointer for a
+        // single absolute motion from an idle stage, so the app never gets
+        // the crossing (enter) event and later presses go nowhere. A second
+        // motion to the same point after a short gap makes it re-pick.
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        self.portal
+            .notify_pointer_motion_absolute(self.node_id, x, y)
             .map_err(portal_error_to_driver)
     }
 

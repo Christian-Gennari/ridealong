@@ -184,6 +184,10 @@ impl Shared {
     }
 }
 
+
+/// How long a Wayland click holds the button. Short enough to feel instant,
+/// long enough that toolkits see a real press before the release.
+const WAYLAND_CLICK_HOLD_MS: u64 = 40;
 fn spawn_presence_worker(shared: Arc<Shared>, receiver: Receiver<PresenceCommand>) {
     crate::overlay::mask::warm_presence_font();
     thread::spawn(move || {
@@ -2286,7 +2290,7 @@ fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, D
                     Instant::now(),
                 );
             }
-            thread::sleep(Duration::from_millis(12));
+            thread::sleep(Duration::from_millis(WAYLAND_CLICK_HOLD_MS));
             {
                 let mut sessions = lock_sessions(shared);
                 if let Err(error) =
