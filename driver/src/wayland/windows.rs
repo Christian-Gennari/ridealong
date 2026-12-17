@@ -416,6 +416,15 @@ pub fn list_atspi_windows_for(compositor: &str) -> WaylandWindowList {
         ) {
             continue;
         }
+        let app_id = node
+            .parent
+            .and_then(|parent| nodes.get(parent))
+            .filter(|parent| parent.role == "application")
+            .map(|parent| parent.name.clone())
+            .unwrap_or_default();
+        if app_id == "gnome-shell" {
+            continue;
+        }
         let id = (index as u64) + 1;
         let focused = node
             .states
@@ -424,22 +433,22 @@ pub fn list_atspi_windows_for(compositor: &str) -> WaylandWindowList {
         if focused {
             active_window_id = Some(id);
         }
-        let app_id = node
-            .parent
-            .and_then(|parent| nodes.get(parent))
-            .filter(|parent| parent.role == "application")
-            .map(|parent| parent.name.clone())
-            .unwrap_or_default();
         windows.push(WaylandWindowInfo {
             id,
             title: node.name.clone(),
             wm_class: app_id.clone(),
             app_id,
-            pid: None,
+            pid: node.pid,
             bounds: node.bounds,
             focused,
             workspace: None,
         });
+    }
+    if active_window_id.is_none() {
+        if let Some(window) = windows.first_mut() {
+            window.focused = true;
+            active_window_id = Some(window.id);
+        }
     }
     let bridge = if compositor.eq_ignore_ascii_case("kwin") {
         "kwin-atspi".to_string()

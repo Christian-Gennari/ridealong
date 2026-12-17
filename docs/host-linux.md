@@ -11,7 +11,7 @@ disabled until you install and start the user service.
 ## Commands
 
 ```sh
-ridealong host install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput]
+ridealong host install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput] [--backend auto|x11|wayland]
 ridealong host start [--foreground] [--port N] [--unsafe-no-systemd]
 ridealong host stop
 ridealong host status
@@ -52,33 +52,75 @@ The driver selects a backend from `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`,
 
 ### X11 vs Wayland compatibility matrix
 
-| Session / compositor | Capture | Input injection | Window bridge | Overlay |
+| Session / compositor | Capture | Input injection | Window bridge | Overlay / presence |
 |---|---|---|---|---|
 | Xorg (X11) | Native X11 capture with damage tracking | XTest plus XInput2 raw physical-input monitor | X11 window list and focus, AT-SPI2 fallback | Native X11 click-through overlay with XShape |
-| GNOME Wayland (Mutter) | XDG Desktop Portal ScreenCast (PipeWire) | Portal RemoteDesktop / libei (EIS); `uinput` fallback when enabled | AT-SPI2 | Layer-shell unavailable; needs the optional GNOME Shell extension (`overlay: false` without it) |
-| KDE Plasma Wayland (KWin) | XDG Desktop Portal ScreenCast (PipeWire) | Portal RemoteDesktop / libei (EIS); `uinput` fallback | KWin AT-SPI2 | `zwlr_layer_shell_v1` |
-| Sway (wlroots) | XDG Desktop Portal ScreenCast or `zwlr_screencopy_manager_v1` fallback | Portal/libei, wlroots virtual-pointer/keyboard, or `uinput` | Sway IPC | `zwlr_layer_shell_v1` |
-| Hyprland (wlroots) | Portal ScreenCast or screencopy fallback | Portal/libei, wlroots virtual input, or `uinput` | Hyprland IPC | `zwlr_layer_shell_v1` |
-| COSMIC | XDG Desktop Portal ScreenCast (PipeWire) | Portal RemoteDesktop / libei (EIS); `uinput` fallback | AT-SPI2 | `zwlr_layer_shell_v1` capability path |
+| GNOME Wayland (Mutter) | XDG Desktop Portal ScreenCast stream decoded over PipeWire | Portal RemoteDesktop v2 `NotifyPointer*` / `NotifyKeyboard*` methods (verified on Ubuntu 24.04 / GNOME 46) | AT-SPI2 with process IDs; filters `gnome-shell` pseudo-windows and falls back to the focused window | Layer-shell unavailable; the optional GNOME Shell extension renders annotations, control bar and minimal presence pill/ripple. Without it `overlay: false` and presence degrades to no visible indicator |
+| KDE Plasma Wayland (KWin), Sway, Hyprland, COSMIC | Capability probes only in this build (Portal ScreenCast / screencopy paths are not validated end to end) | Capability probes only (Portal/libei/wlroots/uinput paths are not validated end to end) | AT-SPI2 where available | Layer-shell capability is reported for wlroots/KWin/COSMIC, but the native surface path is not validated in this build |
 
-Wayland requires `xdg-desktop-portal` with ScreenCast and RemoteDesktop
-support. The portal prompts you to share the screen and may persist a restore
-token under `~/.config/ridealong/portal-restore-token`. Without portal support
-the driver reports `portal_unavailable` and remediation text instead of
-silently failing.
+Wayland support in this build is tested end to end on GNOME Wayland (headless
+Mutter on Ubuntu 24.04). Other Wayland compositors are detected from the
+environment and report capabilities/remediation, but their capture, input and
+overlay paths have not been validated against a real compositor.
 
-The GNOME Shell extension is optional and never installed without consent. Its
-source and install steps are in
-`driver/src/overlay/gnome/README.md`. It adds an annotation layer with input
-passthrough and a separate interactive control bar with Take over, Hand back
-and Stop buttons. On X11 GNOME uses the native X11 overlay and does not need the
-extension.
+### GNOME Wayland details and limits
 
-The Wayland overlay uses layer-shell annotation surfaces anchored to all edges
-with an empty input region (click-through). The control bar is a separate
-surface whose input region covers only the bar. A capture-sync barrier hides
-the overlay before capture and rejects frames whose timestamp is not newer than
-the hide commit, so annotations and captions do not appear in agent captures.
+* **XWayland is still required.** The driver opens an X11 connection at startup
+  (for legacy paths such as X11 input/clipboard helpers), so a Wayland session
+  without an XWayland display fails with an explicit error naming the missing
+  XWayland display. `DISPLAY` and `XAUTHORITY` must point at XWayland.
+* **Portal consent.** `xdg-desktop-portal` with ScreenCast and RemoteDesktop is
+  required. On first use the portal prompts you to share the screen and allow
+  remote input; the driver requests a persistent restore token
+  (`persist_mode=2` on `SelectDevices`) and stores it in
+  `~/.config/ridealong/portal-restore-token` (overridable with
+  `RIDEALONG_CONFIG_DIR`, `XDG_CONFIG_HOME` or `RIDEALONG_PORTAL_TOKEN_PATH`).
+  Later starts reuse the token without a prompt. If the portal has no matching
+  permission, the driver reports the open error and remediation guidance about
+  approving the prompt or seeding a token. Never disable the portal or weaken
+  its permission checks; the test rig seeds the real GNOME PermissionStore
+  (`remote-desktop` table) with the same token so CI runs need no human click.
+* **Input.** Pointer and keyboard injection use the portal RemoteDesktop
+  `Notify*` methods. The driver sends a short `Shift_L` tap after starting the
+  session because Mutter drops the first virtual key event. `eisAvailable` and
+  `connectToEis` report what the portal advertises; the libei/EIS path is not
+  used for injection in this build. On some systems the first key event after
+  connect can still be lost; type a warm-up key or retry once.
+* **Clipboard.** The portal clipboard is not implemented in this build.
+  `clipboard_get`, `clipboard_set`, `clipboard_restore` and `desktop_type` with
+  `method: "clipboard"` return an unsupported-capability error on Wayland; use
+  keyboard typing (`method: "auto"` or `"keyboard"`) or files.
+* **Windows and snapshots.** Window lists come from AT-SPI2 and process IDs
+  rather than a compositor protocol. Native Wayland client bounds are not
+  available from the compositor, so only nodes that expose AT-SPI extents have
+  usable bounds; GNOME Shell's own accessibility nodes are skipped. When no
+  client window list exists, the focused window is used. Prefer coordinates or
+  screenshots when an accessibility node has invalid bounds.
+* **Presence and overlay.** With the optional extension enabled, the driver
+  writes `$XDG_RUNTIME_DIR/ridealong/overlay-state.json` and emits
+  `org.ridealong.Overlay.StateChanged`; the extension renders the minimal
+  presence pill/ripple and control bar. Without the extension, overlay and
+  presence report `overlay: false` / `presenceRendering: "none"` and actions
+  still work. Agent screenshots hide overlay state, wait for the extension's state ack
+  and a fresh capture frame so annotations and presence do not leak into
+  captures; viewer stream frames keep the overlay visible.
+* **Physical input priority.** On Wayland, human input monitoring uses evdev
+  (`/dev/input/event*`). In a container or headless test session with no
+  devices, capabilities report `inputMonitor.enabled: false` with remediation
+  and state that viewer Stop and `/api/panic` still halt input while double-Esc
+  needs `/dev/input` access. The viewer Stop button and emergency stop always
+  revoke the lease, release held keys/buttons and lock input.
+* **Containment.** With a systemd user manager, launches run in a transient
+  `ridealong-<session>.slice`. Without one (for example a headless container),
+  `--unsafe-no-systemd` / `unsafeNoSystemd: true` degrades to process-group
+  cleanup; `desktop_launch` reports `containment: "pgid"` and a null slice.
+* **Portal restore seeding for tests.** `scripts/wayland-test/run.sh` builds
+  and runs the rig; `seed_portal_permission.py` writes the restore token and GNOME permission-store entry only inside the
+  throwaway container user's config/portal store. `scripts/wayland-test/run.sh`
+  boots headless GNOME Shell, PipeWire, portal, a GTK test app and runs
+  `scripts/e2e-wayland.mjs`. See the script header for required options and
+  set `RIDEALONG_WAYLAND_EXTENSION=0` to test the degraded path without the
+  extension.
 
 ## Permissions
 

@@ -167,6 +167,25 @@ impl WaylandControlBarSurface {
     }
 }
 
+/// File written by the GNOME Shell extension after it applies overlay state.
+/// The driver waits for a matching generation before taking agent captures so
+/// the extension has hidden annotations and presence before the frame is used.
+pub fn overlay_state_ack_path() -> Option<PathBuf> {
+    let runtime = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            env::var("RIDEALONG_RUNTIME_DIR")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })?;
+    Some(
+        PathBuf::from(runtime)
+            .join("ridealong")
+            .join("overlay-state-ack.json"),
+    )
+}
+
 pub fn gnome_extension_installed() -> bool {
     if env::var("RIDEALONG_GNOME_EXTENSION")
         .map(|value| {
@@ -319,5 +338,101 @@ impl CaptureSyncBarrier {
     pub fn finish(&mut self) {
         self.hide_commit_timestamp_ms = None;
         self.waiting = false;
+    }
+}
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use serde_json::Value;
+
+/// Publishes overlay/presence state for the optional GNOME Shell extension
+/// through `$XDG_RUNTIME_DIR/ridealong/overlay-state.json` and the
+/// `org.ridealong.Overlay.StateChanged` D-Bus signal.
+pub struct WaylandOverlayPublisher {
+    path: PathBuf,
+    connection: Option<zbus::blocking::Connection>,
+    last_payload: Option<String>,
+    write_failed: bool,
+}
+
+impl WaylandOverlayPublisher {
+    pub fn new() -> Self {
+        let runtime = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                env::var("RIDEALONG_RUNTIME_DIR")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
+        let path = env::var("RIDEALONG_OVERLAY_STATE_PATH")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                runtime
+                    .as_ref()
+                    .map(|dir| PathBuf::from(dir).join("ridealong").join("overlay-state.json"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp/ridealong/overlay-state.json"));
+        let connection = zbus::blocking::Connection::session().ok();
+        Self {
+            path,
+            connection,
+            last_payload: None,
+            write_failed: false,
+        }
+    }
+
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    pub fn publish(&mut self, state: &Value) {
+        let payload = match serde_json::to_string(state) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        if self.last_payload.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        self.last_payload = Some(payload.clone());
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let temp = self.path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let result = (|| -> std::io::Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true).mode(0o600);
+            let mut file = options.open(&temp)?;
+            file.write_all(payload.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            if !self.write_failed {
+                self.write_failed = true;
+            }
+            let _ = fs::remove_file(&temp);
+        }
+        if let Some(connection) = self.connection.as_ref() {
+            let _ = connection.emit_signal(
+                None::<&str>,
+                "/org/ridealong/Overlay",
+                "org.ridealong.Overlay",
+                "StateChanged",
+                &(payload.as_str(),),
+            );
+        }
+    }
+}
+
+impl Default for WaylandOverlayPublisher {
+    fn default() -> Self {
+        Self::new()
     }
 }

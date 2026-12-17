@@ -146,7 +146,7 @@ const startFakeDriver = async (socketPath) => {
   return { socketPath, calls };
 };
 
-const startHostBridge = async (t) => {
+const startHostBridge = async (t, envOverrides = {}) => {
   const tmpBase = os.tmpdir().length > 40 && fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
   const dir = fs.mkdtempSync(path.join(tmpBase, "ra-hm-"));
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
@@ -170,6 +170,7 @@ const startHostBridge = async (t) => {
     RIDEALONG_FILES: filesDir,
     RIDEALONG_INIT_SOCK: path.join(dir, "init.sock"),
     RIDEALONG_IDLE_RELEASE_MIN: "0",
+    ...envOverrides,
   };
   const child = spawn(process.execPath, [BRIDGE, "--mode", "host"], {
     env,
@@ -250,4 +251,42 @@ test("host mode lists desktop tools without CDP, routes to host daemon with Bear
   const end = bridge.host.seen.find((entry) => entry.path === "/api/session/end");
   assert.equal(end.headers.authorization, "Bearer host-secret");
   assert.equal(end.body.id, `s1-${process.pid}`);
+});
+
+test("host mode desktop_launch uses degraded PGID containment when host.json sets unsafeNoSystemd", async (t) => {
+  const tmpBase = os.tmpdir().length > 40 && fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+  const dir = fs.mkdtempSync(path.join(tmpBase, "ra-hm-degraded-"));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const fakeBin = path.join(dir, "bin");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  for (const name of ["systemctl", "systemd-run"]) {
+    const script = path.join(fakeBin, name);
+    fs.writeFileSync(script, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.chmodSync(script, 0o755);
+  }
+  const configHome = path.join(dir, "config");
+  fs.mkdirSync(path.join(configHome, "ridealong"), { recursive: true });
+  fs.writeFileSync(path.join(configHome, "ridealong", "host.json"), JSON.stringify({
+    unsafeNoSystemd: true,
+    strictness: "strict",
+  }));
+  const bridge = await startHostBridge(t, {
+    XDG_CONFIG_HOME: configHome,
+    RIDEALONG_STRICTNESS: "off",
+    PATH: `${fakeBin}:${process.env.PATH}`,
+  });
+  const launched = await bridge.call("desktop_launch", {
+    app: "/bin/sleep",
+    args: ["30"],
+  });
+  assert.equal(launched.result.isError, undefined, JSON.stringify(launched));
+  const launchedJson = JSON.parse(launched.result.content[0].text);
+  assert.equal(launchedJson.containment, "pgid");
+  assert.equal(launchedJson.slice, null);
+  assert.ok(Number.isInteger(launchedJson.pid) && launchedJson.pid > 0);
+  const pid = launchedJson.pid;
+  bridge.child.stdin.end();
+  await waitFor(() => {
+    try { process.kill(pid, 0); return false; } catch { return true; }
+  }, 5000, "degraded launched process reaped on session end");
 });
