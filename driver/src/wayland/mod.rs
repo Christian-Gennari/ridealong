@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+pub mod backend;
 pub mod capture;
 pub mod libei;
+pub mod pipewire;
 pub mod portal;
 pub mod windows;
 

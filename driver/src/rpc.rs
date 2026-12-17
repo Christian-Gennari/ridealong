@@ -27,6 +27,9 @@ use crate::overlay::{parse_annotation_value, OverlayManager};
 use crate::panic::{HumanReleaseCallback, PanicController};
 use crate::session::{DriverError, HeldRelease, Rect, SessionManager, SnapshotRef};
 use crate::wayland;
+use crate::wayland::backend::{
+    button_name_to_evdev, crop_rgba, encode_rgba_png, keysym_key_id, WaylandBackend,
+};
 use crate::x11::damage::{compute_dirty_tiles, TileDiff};
 use crate::x11::raw_input::RawInputMonitor;
 use crate::x11::input::{
@@ -149,6 +152,7 @@ struct Shared {
     compositor: String,
     sessions: Arc<Mutex<SessionManager>>,
     x11: Mutex<X11Backend>,
+    wayland: Option<Mutex<WaylandBackend>>,
     overlay: Mutex<OverlayManager>,
     frame_stream: Mutex<FrameStreamState>,
     panic: Arc<PanicController>,
@@ -266,6 +270,70 @@ fn spawn_presence_worker(shared: Arc<Shared>, receiver: Receiver<PresenceCommand
     });
 }
 
+fn spawn_overlay_command_listener(shared: Arc<Shared>) {
+    thread::spawn(move || {
+        let rule = (|| -> Result<zbus::MatchRule, zbus::Error> {
+            let builder = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal);
+            let builder = builder.interface("org.ridealong.Overlay")?;
+            let builder = builder.member("Command")?;
+            let builder = builder.path("/org/ridealong/Overlay")?;
+            Ok(builder.build())
+        })();
+        let Ok(rule) = rule else {
+            return;
+        };
+        let Ok(connection) = zbus::blocking::Connection::session() else {
+            return;
+        };
+        let Ok(iterator) = zbus::blocking::MessageIterator::for_match_rule(rule, &connection, Some(32))
+        else {
+            return;
+        };
+        for message in iterator {
+            let Ok(message) = message else {
+                continue;
+            };
+            let Ok(command) = message.body().deserialize::<String>() else {
+                continue;
+            };
+            match command.trim().to_ascii_lowercase().as_str() {
+                "stop" => {
+                    shared.enqueue_presence(PresenceCommand::Clear);
+                    let releases = {
+                        let mut sessions = lock_sessions(&shared);
+                        shared
+                            .panic
+                            .trigger_panic("overlay_stop".to_string(), &mut sessions)
+                    };
+                    let _ = shared.release_releases(&releases);
+                    let mut overlay = lock_overlay(&shared);
+                    overlay.destroy_all();
+                }
+                "takeover" => {
+                    shared.enqueue_presence(PresenceCommand::Clear);
+                    let releases = {
+                        let mut sessions = lock_sessions(&shared);
+                        shared.panic.trigger_human_activity(
+                            crate::panic::HumanActivityKind::ButtonPress,
+                            "overlay take over button",
+                            &mut sessions,
+                        )
+                    };
+                    let _ = shared.release_releases(&releases);
+                }
+                "handback" => {
+                    let releases = {
+                        let mut sessions = lock_sessions(&shared);
+                        shared.panic.clear(&mut sessions, None, None, true)
+                    };
+                    let _ = shared.release_releases(&releases);
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
 fn lock_sessions(shared: &Shared) -> MutexGuard<'_, SessionManager> {
     shared
         .sessions
@@ -285,6 +353,78 @@ fn lock_overlay(shared: &Shared) -> MutexGuard<'_, OverlayManager> {
         .overlay
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_wayland(shared: &Shared) -> Result<MutexGuard<'_, WaylandBackend>, DriverError> {
+    let Some(wayland) = shared.wayland.as_ref() else {
+        return Err(DriverError::UnsupportedCapability(
+            "the Wayland backend is not active (select --backend wayland on a Wayland session)"
+                .to_string(),
+        ));
+    };
+    Ok(wayland
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+fn release_backend_input(
+    shared: &Shared,
+    releases: &[HeldRelease],
+) -> (Vec<String>, Vec<String>) {
+    if shared.backend == "wayland" {
+        if releases.iter().all(HeldRelease::is_empty) {
+            return (Vec::new(), Vec::new());
+        }
+        match lock_wayland(shared) {
+            Ok(mut wayland) => match wayland.ensure_open() {
+                Ok(session) => session.release_all(releases),
+                Err(_) => {
+                    let mut keys = Vec::new();
+                    let mut buttons = Vec::new();
+                    for release in releases {
+                        keys.extend(release.keys.iter().map(|(_, name)| name.clone()));
+                        buttons.extend(release.buttons.iter().map(|(_, name)| name.clone()));
+                    }
+                    (keys, buttons)
+                }
+            },
+            Err(_) => (Vec::new(), Vec::new()),
+        }
+    } else {
+        let mut x11 = lock_x11(shared);
+        let result = if releases.iter().all(HeldRelease::is_empty) {
+            (Vec::new(), Vec::new())
+        } else {
+            perform_releases(&mut x11, releases)
+        };
+        let _ = x11.restore_remapped_keycodes();
+        result
+    }
+}
+
+fn wayland_available() -> bool {
+    let env = wayland::current_env();
+    let session_type = env
+        .get("XDG_SESSION_TYPE")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    session_type == "wayland"
+        || env
+            .get("WAYLAND_DISPLAY")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        || env
+            .get("WAYLAND_SOCKET")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        || env
+            .get("SWAYSOCK")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        || env
+            .get("HYPRLAND_INSTANCE_SIGNATURE")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
 }
 
 fn lock_frame_stream(shared: &Shared) -> MutexGuard<'_, FrameStreamState> {
@@ -343,8 +483,7 @@ impl Shared {
             sessions.drain_expired(now)
         };
         if !releases.is_empty() {
-            let mut x11 = lock_x11(self);
-            let _ = perform_releases(&mut x11, &releases);
+            let _ = release_backend_input(self, &releases);
         }
         let mut overlay = lock_overlay(self);
         overlay.service_events();
@@ -356,21 +495,11 @@ impl Shared {
             let mut sessions = lock_sessions(self);
             sessions.drain_all_input()
         };
-        let mut x11 = lock_x11(self);
-        let result = perform_releases(&mut x11, &releases);
-        let _ = x11.restore_remapped_keycodes();
-        result
+        release_backend_input(self, &releases)
     }
 
     fn release_releases(&self, releases: &[HeldRelease]) -> (Vec<String>, Vec<String>) {
-        let mut x11 = lock_x11(self);
-        let result = if releases.iter().all(HeldRelease::is_empty) {
-            (Vec::new(), Vec::new())
-        } else {
-            perform_releases(&mut x11, releases)
-        };
-        let _ = x11.restore_remapped_keycodes();
-        result
+        release_backend_input(self, releases)
     }
 }
 
@@ -419,39 +548,51 @@ fn platform_backend_mismatch(backend: &str) -> String {
 
 pub fn run(options: ServeOptions) -> Result<i32, String> {
     let env = wayland::current_env();
-    let backend = match options.backend.as_str() {
-        "auto" | "x11" => "x11".to_string(),
+    let requested_backend = match options.backend.as_str() {
+        "auto" => {
+            if wayland_available() {
+                "wayland"
+            } else {
+                "x11"
+            }
+        }
+        "x11" => "x11",
         "macos" => return Err(platform_backend_mismatch("macos")),
         "windows" => return Err(platform_backend_mismatch("windows")),
-        "wayland" => {
-            if !wayland::display_available(&env) {
-                return Err(
-                    "Wayland backend unavailable: WAYLAND_DISPLAY/WAYLAND_SOCKET is not set; run inside a Wayland session or select --backend x11".to_string(),
-                );
-            }
-            let probe = wayland::portal::probe_portal();
-            let capabilities = wayland::detect_capabilities_from(&env, &probe);
-            if !capabilities.portal_available
-                || !capabilities.screen_cast
-                || !capabilities.remote_desktop
-            {
-                return Err(format!(
-                    "Wayland backend unavailable: xdg-desktop-portal ScreenCast and RemoteDesktop are required (portalAvailable={}, screenCast={}, remoteDesktop={}, compositor={}, windowBridge={}, error={}); install/enable xdg-desktop-portal with RemoteDesktop support or select --backend x11",
-                    capabilities.portal_available,
-                    capabilities.screen_cast,
-                    capabilities.remote_desktop,
-                    capabilities.compositor,
-                    capabilities.window_bridge,
-                    capabilities.portal_error.as_deref().unwrap_or("portal interfaces missing")
-                ));
-            }
-            "wayland".to_string()
-        }
+        "wayland" => "wayland",
         other => {
             return Err(format!(
                 "unsupported backend '{other}' (expected 'auto', 'x11', 'wayland', 'macos' or 'windows')"
             ))
         }
+    };
+    let mut wayland_probe = None;
+    let backend = if requested_backend == "wayland" {
+        if !wayland::display_available(&env) {
+            return Err(
+                "Wayland backend unavailable: WAYLAND_DISPLAY/WAYLAND_SOCKET is not set; run inside a Wayland session or select --backend x11".to_string(),
+            );
+        }
+        let probe = wayland::portal::probe_portal();
+        let capabilities = wayland::detect_capabilities_from(&env, &probe);
+        if !capabilities.portal_available
+            || !capabilities.screen_cast
+            || !capabilities.remote_desktop
+        {
+            return Err(format!(
+                "Wayland backend unavailable: xdg-desktop-portal ScreenCast and RemoteDesktop are required (portalAvailable={}, screenCast={}, remoteDesktop={}, compositor={}, windowBridge={}, error={}); install/enable xdg-desktop-portal with ScreenCast and RemoteDesktop support and make sure xdg-desktop-portal-gnome is running (remediation: flatpak/session portal), or select --backend x11",
+                capabilities.portal_available,
+                capabilities.screen_cast,
+                capabilities.remote_desktop,
+                capabilities.compositor,
+                capabilities.window_bridge,
+                capabilities.portal_error.as_deref().unwrap_or("portal interfaces missing")
+            ));
+        }
+        wayland_probe = Some(probe);
+        "wayland".to_string()
+    } else {
+        "x11".to_string()
     };
     let compositor = if backend == "wayland" {
         let detected = wayland::detect_wayland_compositor(&env);
@@ -485,6 +626,21 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         std::env::var("RIDEALONG_PRESENCE").ok().as_deref(),
         options.host_mode,
     );
+    let wayland_backend = if backend == "wayland" {
+        let probe = wayland_probe
+            .clone()
+            .unwrap_or_else(wayland::portal::probe_portal);
+        let capabilities = wayland::detect_capabilities_from(&env, &probe);
+        let token_path = wayland::backend::restore_token_path(&env);
+        let mut backend_state = WaylandBackend::new(capabilities, token_path);
+        backend_state.try_open_if_token_present();
+        if let Some(error) = backend_state.open_error() {
+            eprintln!("ridealong-desktop: Wayland portal session: {error}");
+        }
+        Some(Mutex::new(backend_state))
+    } else {
+        None
+    };
     let (presence_tx, presence_rx) = if presence_mode == PresenceMode::Off {
         (None, None)
     } else {
@@ -498,6 +654,7 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         compositor,
         sessions: Arc::new(Mutex::new(SessionManager::new())),
         x11: Mutex::new(x11),
+        wayland: wayland_backend,
         overlay: Mutex::new(OverlayManager::new(&options.display, &backend)),
         frame_stream: Mutex::new(FrameStreamState::new()),
         panic: Arc::new(PanicController::new()),
@@ -513,6 +670,9 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
     });
     if let Some(receiver) = presence_rx {
         spawn_presence_worker(Arc::clone(&shared), receiver);
+    }
+    if backend == "wayland" {
+        spawn_overlay_command_listener(Arc::clone(&shared));
     }
 
     let release_callback: HumanReleaseCallback = {
@@ -539,20 +699,34 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
             Arc::clone(&release_callback),
         ) {
             Ok(monitor) => {
-                monitor_modes.push("evdev");
                 monitor_device_count = monitor.devices().len();
                 if monitor_device_count == 0 {
                     let access = evdev::check_evdev_access(Path::new("/dev/input"));
                     monitor_errors.push(if access.remediation.is_empty() {
-                        "no readable physical /dev/input/event* devices".to_string()
+                        "no readable physical /dev/input/event* devices; physical human priority and double-Esc are unavailable on this session (viewer Stop still works)".to_string()
                     } else {
-                        access.remediation
+                        format!(
+                            "{} Physical human priority and double-Esc are unavailable on this session (viewer Stop still works).",
+                            access.remediation
+                        )
                     });
+                } else {
+                    monitor_modes.push("evdev");
+                    evdev_handle = Some(monitor);
                 }
-                evdev_handle = Some(monitor);
             }
             Err(error) => {
-                monitor_errors.push(format!("evdev monitor failed: {error}"));
+                let access = evdev::check_evdev_access(Path::new("/dev/input"));
+                if access.remediation.is_empty() {
+                    monitor_errors.push(format!(
+                        "evdev monitor failed: {error}; physical human priority and double-Esc are unavailable (viewer Stop still works)"
+                    ));
+                } else {
+                    monitor_errors.push(format!(
+                        "evdev monitor failed: {error}; {}. Physical human priority and double-Esc are unavailable (viewer Stop still works)",
+                        access.remediation
+                    ));
+                }
             }
         }
     }
@@ -661,6 +835,9 @@ pub fn run(options: ServeOptions) -> Result<i32, String> {
         overlay.destroy_all();
     }
     let _ = shared.release_all_held();
+    if let Ok(mut wayland) = lock_wayland(&shared) {
+        wayland.close();
+    }
     drop(listener);
     Ok(0)
 }
@@ -1248,28 +1425,140 @@ fn platform_capabilities_json(host_mode: bool) -> Value {
 fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
     let (width, height, xtest, xshm, xshape) = {
         let mut x11 = lock_x11(shared);
-        let (width, height) = x11.screen_size()?;
-        (width, height, x11.has_xtest(), x11.has_xshm(), x11.has_shape())
-    };
-    let overlay_available = if shared.backend == "x11" {
-        xshape
-    } else {
-        wayland_layer_shell_supported(&shared.compositor)
+        let (x11_width, x11_height) = x11.screen_size()?;
+        (
+            x11_width,
+            x11_height,
+            x11.has_xtest(),
+            x11.has_xshm(),
+            x11.has_shape(),
+        )
     };
     let atspi_available = atspi::is_available();
     let audio_status = audio::AudioStatus::probe();
     let status = shared.panic.snapshot();
     let platform_capabilities = platform_capabilities_json(shared.host_mode);
+    if shared.backend == "wayland" {
+        let (wayland_width, wayland_height, wayland_caps, open_error, extension_installed) = {
+            let wayland = lock_wayland(shared)?;
+            let dims = wayland.dimensions();
+            (
+                dims.map(|(w, _)| w).unwrap_or(width),
+                dims.map(|(_, h)| h).unwrap_or(height),
+                wayland.capabilities().clone(),
+                wayland.open_error().map(str::to_string),
+                crate::overlay::wayland::gnome_extension_installed(),
+            )
+        };
+        let overlay_available = wayland_layer_shell_supported(&shared.compositor);
+        let presence_rendering = if overlay_available {
+            if extension_installed {
+                "gnome-shell-extension"
+            } else {
+                "layer-shell"
+            }
+        } else {
+            "none"
+        };
+        let input_monitor = lock_input_monitor(shared);
+        let mut remediation: Vec<String> = Vec::new();
+        if let Some(error) = open_error {
+            remediation.push(format!(
+                "Wayland portal restore failed: {error}. Approve the ScreenCast/RemoteDesktop prompt on the desktop, or seed a saved restore token at the configured portal restore-token path."
+            ));
+        }
+        if !overlay_available {
+            if shared.compositor == "gnome" {
+                remediation.push(format!(
+                    "GNOME Wayland has no zwlr_layer_shell_v1; install and enable the optional GNOME Shell extension from driver/src/overlay/gnome (uuid {}) so annotations, the control bar and presence render. Without it overlay/presence degrade to no visible indicator and actions still work.",
+                    crate::overlay::wayland::GNOME_EXTENSION_UUID
+                ));
+            } else {
+                remediation.push(format!(
+                    "The {} compositor window/overlay bridge is not implemented in this build; annotations and presence degrade to no visible indicator.",
+                    shared.compositor
+                ));
+            }
+        }
+        let monitor_enabled = input_monitor
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !monitor_enabled {
+            let detail = input_monitor
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no readable physical /dev/input/event* devices");
+            remediation.push(format!(
+                "Human input priority uses evdev and is unavailable: {detail} Viewer Stop and /api/panic still halt input; double-Esc requires /dev/input access."
+            ));
+        }
+        if !wayland_caps.remote_desktop {
+            remediation.push(
+                "xdg-desktop-portal RemoteDesktop is required for keyboard and pointer input on Wayland."
+                    .to_string(),
+            );
+        }
+        if remediation.is_empty() {
+            remediation.push("No missing Wayland capabilities were detected.".to_string());
+        }
+        return Ok(json!({
+            "backend": "wayland",
+            "display": shared.display,
+            "width": wayland_width,
+            "height": wayland_height,
+            "capture": "portal_screencast_pipewire",
+            "captureBackend": "pipewire",
+            "input": "portal_remote_desktop_notify",
+            "inputBackend": "portal_remote_desktop_notify",
+            "eisAvailable": wayland_caps.connect_to_eis,
+            "windows": "atspi",
+            "windowBridge": wayland_caps.window_bridge,
+            "overlay": overlay_available,
+            "overlayBackend": presence_rendering,
+            "presence": shared.presence_mode.as_str(),
+            "presenceRendering": presence_rendering,
+            "atspi": atspi_available,
+            "xtest": xtest,
+            "xshm": xshm,
+            "frameDelta": true,
+            "actionsBatch": true,
+            "audio": audio_status.available,
+            "hostMode": shared.host_mode,
+            "humanActive": status.get("humanActive").cloned().unwrap_or(Value::Bool(false)),
+            "panicActive": status.get("panicActive").cloned().unwrap_or(Value::Bool(false)),
+            "inputMonitor": input_monitor,
+            "compositor": shared.compositor,
+            "keeper": true,
+            "portalAvailable": wayland_caps.portal_available,
+            "screenCast": wayland_caps.screen_cast,
+            "remoteDesktop": wayland_caps.remote_desktop,
+            "connectToEis": wayland_caps.connect_to_eis,
+            "screencopyFallback": wayland_caps.screencopy_fallback,
+            "wayland": wayland_caps,
+            "waylandCapabilities": wayland_caps,
+            "remediation": remediation,
+            "platform_capabilities": platform_capabilities,
+            "platformCapabilities": platform_capabilities_json(shared.host_mode),
+        }));
+    }
+    let overlay_available = xshape;
+    let remediation: Vec<String> = Vec::new();
     Ok(json!({
         "backend": shared.backend,
         "display": shared.display,
         "width": width,
         "height": height,
+        "capture": "x11_shm",
+        "captureBackend": "x11",
+        "input": "x11_xtest",
+        "windows": "x11",
         "atspi": atspi_available,
         "xtest": xtest,
         "xshm": xshm,
         "overlay": overlay_available,
         "presence": shared.presence_mode.as_str(),
+        "presenceRendering": if overlay_available { "x11-overlay" } else { "none" },
         "frameDelta": true,
         "actionsBatch": true,
         "audio": audio_status.available,
@@ -1279,9 +1568,118 @@ fn method_capabilities(shared: &Shared) -> Result<Value, DriverError> {
         "inputMonitor": lock_input_monitor(shared),
         "compositor": shared.compositor,
         "keeper": true,
+        "remediation": remediation,
         "platform_capabilities": platform_capabilities,
         "platformCapabilities": platform_capabilities_json(shared.host_mode),
     }))
+}
+
+fn epoch_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn is_gnome_compositor(compositor: &str) -> bool {
+    let lower = compositor.trim().to_ascii_lowercase();
+    lower.contains("gnome") || lower.contains("mutter") || lower.contains("ubuntu")
+}
+
+fn wait_for_wayland_overlay_ack(expected_generation: u64, timeout: Duration) -> bool {
+    let Some(path) = crate::overlay::wayland::overlay_state_ack_path() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let generation = value
+                    .get("generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let capture_hidden = value
+                    .get("captureHidden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if generation >= expected_generation && capture_hidden {
+                    return true;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wayland_screenshot_rgba(
+    shared: &Shared,
+    window_id: Option<u32>,
+    region: Option<Rect>,
+    include_overlay: bool,
+) -> Result<(u32, u32, Vec<u8>), DriverError> {
+    if window_id.filter(|id| *id != 0).is_some() {
+        return Err(DriverError::UnsupportedCapability(
+            "window-targeted capture is not available on Wayland (Wayland exposes no global window coordinates); capture the full screen or a region and crop from screenshot coordinates"
+                .to_string(),
+        ));
+    }
+    let frame = if include_overlay {
+        let mut wayland = lock_wayland(shared)?;
+        wayland.captured_frame()?
+    } else {
+        let rendering = wayland_layer_shell_supported(&shared.compositor);
+        let extension_rendering =
+            is_gnome_compositor(&shared.compositor) && crate::overlay::wayland::gnome_extension_installed();
+        let (overlay_active_before, _) = {
+            let overlay = lock_overlay(shared);
+            (overlay.active(), false)
+        };
+        if extension_rendering {
+            if let Some(path) = crate::overlay::wayland::overlay_state_ack_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let mut overlay = lock_overlay(shared);
+        let capture_generation = overlay.generation() + 1;
+        let guard = overlay.begin_capture();
+        let mut ack_timestamp = None;
+        if extension_rendering
+            && overlay_active_before
+            && wait_for_wayland_overlay_ack(capture_generation, Duration::from_millis(350))
+        {
+            ack_timestamp = Some(epoch_millis_now());
+        }
+        let hide_started = epoch_millis_now();
+        let capture_result = {
+            let mut wayland = lock_wayland(shared)?;
+            if rendering && overlay_active_before {
+                if let Some(ack_ms) = ack_timestamp {
+                    // The extension hid its actors before writing the ack. Wait
+                    // for a frame received after that point (or fall back to
+                    // the latest frame once the barrier timeout expires).
+                    wayland.captured_frame_after(ack_ms, Duration::from_millis(500))
+                } else {
+                    wayland.captured_frame_after(hide_started, Duration::from_millis(500))
+                }
+            } else {
+                wayland.captured_frame()
+            }
+        };
+        guard.release();
+        drop(overlay);
+        capture_result?
+    };
+    let width = frame.width;
+    let height = frame.height;
+    let rgba = frame.to_rgba();
+    if let Some(region) = region {
+        crop_rgba(width, height, &rgba, region)
+    } else {
+        Ok((width, height, rgba))
+    }
 }
 
 fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
@@ -1289,6 +1687,7 @@ fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Val
     let window_id = opt_window_id(params, "windowId")?;
     let region = parse_region(params)?;
     let include_overlay = opt_bool(params, "includeOverlay", false)?;
+    let viewer_stream_capture = opt_bool(params, "stream", false)?;
     if let Some(format) = opt_string(params, "format")? {
         if !format.eq_ignore_ascii_case("png") {
             return Err(DriverError::UnsupportedCapability(format!(
@@ -1296,7 +1695,17 @@ fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Val
             )));
         }
     }
-    let (width, height, png) = if include_overlay {
+    let (width, height, png) = if shared.backend == "wayland" {
+        // Viewer stream frames keep the overlay/presence visible; only agent
+        // screenshots hide the overlay and wait for a fresh capture frame.
+        let (width, height, rgba) = wayland_screenshot_rgba(
+            shared,
+            window_id,
+            region,
+            include_overlay || viewer_stream_capture,
+        )?;
+        (width, height, encode_rgba_png(width, height, &rgba)?)
+    } else if include_overlay {
         let mut x11 = lock_x11(shared);
         x11.screenshot_png(window_id, region)?
     } else {
@@ -1320,9 +1729,39 @@ fn method_screenshot(shared: &Shared, params: &Map<String, Value>) -> Result<Val
     }))
 }
 
+fn wayland_windows_value() -> Value {
+    let list = wayland::windows::list_wayland_windows();
+    let windows: Vec<Value> = list
+        .windows
+        .iter()
+        .map(|window| {
+            let id = u32::try_from(window.id).unwrap_or(u32::MAX);
+            json!({
+                "id": id,
+                "title": window.title,
+                "wmClass": window.wm_class,
+                "appId": window.app_id,
+                "pid": window.pid,
+                "bounds": window.bounds,
+                "focused": window.focused,
+                "workspace": window.workspace,
+            })
+        })
+        .collect();
+    json!({
+        "activeWindowId": list.active_window_id.and_then(|id| u32::try_from(id).ok()),
+        "windows": windows,
+        "compositor": list.compositor,
+        "bridge": list.bridge,
+    })
+}
+
 fn method_windows(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     if let Some(session) = opt_string(params, "sessionId")? {
         let _ = session;
+    }
+    if shared.backend == "wayland" {
+        return Ok(wayland_windows_value());
     }
     let overlay_window_ids = {
         let overlay = lock_overlay(shared);
@@ -1351,6 +1790,11 @@ fn method_windows(shared: &Shared, params: &Map<String, Value>) -> Result<Value,
 fn method_focus_window(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let _session_id = req_session(params)?;
     let window_id = req_window_id(params, "windowId")?;
+    if shared.backend == "wayland" {
+        return Err(DriverError::UnsupportedCapability(format!(
+            "focusing window {window_id} is not available on Wayland without compositor window IPC; click the window in its visible area or use desktop_snapshot / screenshot coordinates"
+        )));
+    }
     {
         let mut x11 = lock_x11(shared);
         x11.focus_window(window_id)?;
@@ -1362,6 +1806,11 @@ fn method_close_window(shared: &Shared, params: &Map<String, Value>) -> Result<V
     let _session_id = req_session(params)?;
     let window_id = req_window_id(params, "windowId")?;
     let force = opt_bool(params, "force", false)?;
+    if shared.backend == "wayland" {
+        return Err(DriverError::UnsupportedCapability(format!(
+            "closing window {window_id} is not available on Wayland without compositor window IPC; close the app from its UI or end the MCP session to reap launched apps"
+        )));
+    }
     let closed = {
         let mut x11 = lock_x11(shared);
         x11.close_window(window_id, force)?
@@ -1415,7 +1864,156 @@ fn pick_window_id(
     windows.first().map(|window| window.id).unwrap_or(0)
 }
 
+fn method_snapshot_wayland(
+    shared: &Shared,
+    params: &Map<String, Value>,
+) -> Result<Value, DriverError> {
+    let session_id = opt_string(params, "sessionId")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let window_id_filter = opt_window_id(params, "windowId")?;
+    let max_depth = opt_u32(params, "maxDepth")?.unwrap_or(6).clamp(1, 20);
+    let max_nodes = opt_u32(params, "maxNodes")?.unwrap_or(400).clamp(1, 2000) as usize;
+    let captured_wall = SystemTime::now();
+    let now = Instant::now();
+    let list = wayland::windows::list_wayland_windows();
+    let mut windows: Vec<WindowInfo> = list
+        .windows
+        .iter()
+        .map(|window| WindowInfo {
+            id: u32::try_from(window.id).unwrap_or(u32::MAX),
+            title: window.title.clone(),
+            wm_class: window.wm_class.clone(),
+            pid: window.pid,
+            bounds: window.bounds,
+            focused: window.focused,
+        })
+        .collect();
+    if let Some(filter) = window_id_filter {
+        windows.retain(|window| window.id == filter);
+        if windows.is_empty() {
+            return Err(DriverError::InvalidArgs(format!(
+                "window {filter} was not found"
+            )));
+        }
+    }
+    let active_window_id = list.active_window_id.and_then(|id| u32::try_from(id).ok());
+    let (screen_width, screen_height) = {
+        let wayland = lock_wayland(shared)?;
+        wayland.dimensions().unwrap_or((1920, 1080))
+    };
+    let mut raw_entries = Vec::new();
+    if let Some(atspi_nodes) = atspi::capture_tree(max_depth, max_nodes) {
+        for node in atspi_nodes {
+            let window_id = if let Some(filter) = window_id_filter {
+                let bounds = windows
+                    .iter()
+                    .find(|window| window.id == filter)
+                    .map(|window| window.bounds)
+                    .unwrap_or(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    });
+                if overlap_area(&node.bounds, &bounds) == 0 && node.role != "window" && node.role != "frame" && node.role != "application" {
+                    continue;
+                }
+                filter
+            } else {
+                pick_window_id(&node.bounds, &windows, active_window_id)
+            };
+            raw_entries.push(RawTreeEntry {
+                role: node.role,
+                name: node.name,
+                bounds: node.bounds,
+                actions: node.actions,
+                states: node.states,
+                text: node.text,
+                window_id,
+                parent_index: node.parent,
+            });
+        }
+    }
+    if raw_entries.is_empty() {
+        for window in &windows {
+            let name = if !window.title.is_empty() {
+                window.title.clone()
+            } else if !window.wm_class.is_empty() {
+                window.wm_class.clone()
+            } else {
+                format!("window-{}", window.id)
+            };
+            let mut states = vec!["visible".to_string()];
+            if window.focused {
+                states.push("focused".to_string());
+            }
+            raw_entries.push(RawTreeEntry {
+                role: "window".to_string(),
+                name,
+                bounds: window.bounds,
+                actions: vec!["activate".to_string(), "close".to_string()],
+                states,
+                text: None,
+                window_id: window.id,
+                parent_index: None,
+            });
+        }
+    }
+    let snapshot_refs: Vec<SnapshotRef> = raw_entries
+        .iter()
+        .map(|entry| SnapshotRef {
+            role: entry.role.clone(),
+            name: entry.name.clone(),
+            bounds: entry.bounds,
+            window_id: entry.window_id,
+        })
+        .collect();
+    let (generation, names, _expires_at) = {
+        let mut sessions = lock_sessions(shared);
+        sessions.assign_snapshot(&session_id, now, snapshot_refs)
+    };
+    let mut tree = Vec::with_capacity(raw_entries.len());
+    for (index, entry) in raw_entries.into_iter().enumerate() {
+        let ref_name = names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("e{}", index + 1));
+        let mut object = json!({
+            "ref": ref_name,
+            "role": entry.role,
+            "name": entry.name,
+            "bounds": entry.bounds,
+            "actions": entry.actions,
+            "states": entry.states,
+            "windowId": entry.window_id
+        });
+        if let Some(text) = entry.text {
+            object["text"] = Value::String(text);
+        }
+        if let Some(parent_index) = entry.parent_index {
+            if let Some(parent_ref) = names.get(parent_index) {
+                object["parentRef"] = Value::String(parent_ref.clone());
+            }
+        }
+        tree.push(object);
+    }
+    Ok(json!({
+        "generation": generation,
+        "capturedAt": format_iso8601(captured_wall),
+        "screen": {"width": screen_width, "height": screen_height},
+        "activeWindowId": active_window_id,
+        "windows": windows,
+        "tree": tree,
+        "bridge": list.bridge,
+        "boundsRelative": true,
+    }))
+}
+
 fn method_snapshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
+    if shared.backend == "wayland" {
+        return method_snapshot_wayland(shared, params);
+    }
     let session_id = opt_string(params, "sessionId")?
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "default".to_string());
@@ -1580,6 +2178,14 @@ fn method_snapshot(shared: &Shared, params: &Map<String, Value>) -> Result<Value
     }))
 }
 
+fn wayland_button_evdev(button_name: &str) -> Result<i32, DriverError> {
+    button_name_to_evdev(button_name).ok_or_else(|| {
+        invalid_args(format!(
+            "unknown mouse button '{button_name}' (expected left, middle or right)"
+        ))
+    })
+}
+
 fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
     let lease_token = opt_string(params, "leaseToken")?;
@@ -1618,6 +2224,113 @@ fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, D
     };
     let ref_id = opt_string(params, "ref")?;
     let modifier_names = opt_string_array(params, "modifiers")?.unwrap_or_default();
+    if shared.backend == "wayland" {
+        let evdev_button = wayland_button_evdev(&button_name_arg)?;
+        let mut modifier_specs: Vec<(u32, String)> = Vec::new();
+        for modifier in &modifier_names {
+            let keysym = named_key_to_keysym(modifier)
+                .ok_or_else(|| invalid_args(format!("unknown modifier name '{modifier}'")))?;
+            let name = canonical_key_name(keysym, modifier);
+            if !modifier_specs.iter().any(|(existing, _)| *existing == keysym) {
+                modifier_specs.push((keysym, name));
+            }
+        }
+        let point = {
+            let mut sessions = lock_sessions(shared);
+            shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+            if let Some(ref_id) = ref_id {
+                sessions.resolve_ref_center(&session_id, &ref_id, Instant::now())?
+            } else {
+                let x = req_i32(params, "x")?;
+                let y = req_i32(params, "y")?;
+                (x, y)
+            }
+        };
+        for click_index in 0..count {
+            let mut newly_pressed: Vec<(u8, u32, String)> = Vec::new();
+            {
+                let mut sessions = lock_sessions(shared);
+                shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+                let mut wayland = lock_wayland(shared)?;
+                let session = wayland.ensure_open()?;
+                session.pointer_move(point.0, point.1)?;
+                // Let Mutter apply the absolute pointer motion before the
+                // button event, otherwise the click can land at the old point.
+                thread::sleep(Duration::from_millis(80));
+                for (keysym, name) in &modifier_specs {
+                    let code = keysym_key_id(*keysym);
+                    if sessions.is_key_held(&session_id, code) {
+                        continue;
+                    }
+                    if let Err(error) = session.keysym(*keysym, true) {
+                        for (_, pressed, _) in newly_pressed.iter().rev() {
+                            let _ = session.keysym(*pressed, false);
+                            sessions.remove_key(&session_id, keysym_key_id(*pressed));
+                        }
+                        return Err(error);
+                    }
+                    sessions.record_key_down(&session_id, code, name.clone(), Instant::now());
+                    newly_pressed.push((code, *keysym, name.clone()));
+                }
+                if let Err(error) = session.pointer_button(evdev_button, true) {
+                    for (_, pressed, _) in newly_pressed.iter().rev() {
+                        let _ = session.keysym(*pressed, false);
+                        sessions.remove_key(&session_id, keysym_key_id(*pressed));
+                    }
+                    return Err(error);
+                }
+                sessions.record_button_down(
+                    &session_id,
+                    button,
+                    button_name(button),
+                    Instant::now(),
+                );
+            }
+            thread::sleep(Duration::from_millis(12));
+            {
+                let mut sessions = lock_sessions(shared);
+                if let Err(error) =
+                    shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())
+                {
+                    sessions.remove_button(&session_id, button);
+                    let mut wayland = lock_wayland(shared)?;
+                    if let Ok(session) = wayland.ensure_open() {
+                        let _ = session.pointer_button(evdev_button, false);
+                        for (_, keysym, _) in newly_pressed.iter().rev() {
+                            let _ = session.keysym(*keysym, false);
+                        }
+                    }
+                    for (_, keysym, _) in newly_pressed.iter().rev() {
+                        sessions.remove_key(&session_id, keysym_key_id(*keysym));
+                    }
+                    return Err(error);
+                }
+                let result = {
+                    let mut wayland = lock_wayland(shared)?;
+                    let session = wayland.ensure_open()?;
+                    let mut result = session.pointer_button(evdev_button, false);
+                    if result.is_ok() {
+                        for (_, keysym, _) in newly_pressed.iter().rev() {
+                            if let Err(error) = session.keysym(*keysym, false) {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    result
+                };
+                sessions.remove_button(&session_id, button);
+                for (_, keysym, _) in &newly_pressed {
+                    sessions.remove_key(&session_id, keysym_key_id(*keysym));
+                }
+                result?;
+            }
+            if click_index + 1 < count {
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        return Ok(json!({"ok": true, "x": point.0, "y": point.1}));
+    }
     let modifier_specs: Vec<(u8, String)> = if modifier_names.is_empty() {
         Vec::new()
     } else {
@@ -1736,10 +2449,17 @@ fn method_click(shared: &Shared, params: &Map<String, Value>) -> Result<Value, D
 fn method_move(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let session_id = req_session(params)?;
     let lease_token = opt_string(params, "leaseToken")?;
-    let sessions = lock_sessions(shared);
-    shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    {
+        let sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+    }
     let x = req_i32(params, "x")?;
     let y = req_i32(params, "y")?;
+    if shared.backend == "wayland" {
+        let mut wayland = lock_wayland(shared)?;
+        wayland.ensure_open()?.pointer_move(x, y)?;
+        return Ok(json!({"ok": true}));
+    }
     let mut x11 = lock_x11(shared);
     x11.move_pointer(x, y)?;
     x11.sync()?;
@@ -1764,6 +2484,53 @@ fn method_drag(shared: &Shared, params: &Map<String, Value>) -> Result<Value, Dr
         ))
     })?;
     let steps = opt_u32(params, "steps")?.unwrap_or(10).clamp(1, 100);
+    if shared.backend == "wayland" {
+        let evdev_button = wayland_button_evdev(&button_name_arg)?;
+        {
+            let mut sessions = lock_sessions(shared);
+            shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+            let mut wayland = lock_wayland(shared)?;
+            let session = wayland.ensure_open()?;
+            session.pointer_move(from_x, from_y)?;
+            thread::sleep(Duration::from_millis(80));
+            session.pointer_button(evdev_button, true)?;
+            sessions.record_button_down(&session_id, button, button_name(button), Instant::now());
+        }
+        for step in 1..=steps {
+            thread::sleep(Duration::from_millis(15));
+            let fraction = step as f64 / steps as f64;
+            let current_x = if step == steps {
+                to_x
+            } else {
+                (from_x as f64 + (to_x as f64 - from_x as f64) * fraction).round() as i32
+            };
+            let current_y = if step == steps {
+                to_y
+            } else {
+                (from_y as f64 + (to_y as f64 - from_y as f64) * fraction).round() as i32
+            };
+            let mut sessions = lock_sessions(shared);
+            if let Err(error) =
+                shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())
+            {
+                sessions.remove_button(&session_id, button);
+                if let Ok(mut wayland) = lock_wayland(shared) {
+                    if let Ok(session) = wayland.ensure_open() {
+                        let _ = session.pointer_button(evdev_button, false);
+                    }
+                }
+                return Err(error);
+            }
+            let mut wayland = lock_wayland(shared)?;
+            let session = wayland.ensure_open()?;
+            session.pointer_move(current_x, current_y)?;
+            if step == steps {
+                session.pointer_button(evdev_button, false)?;
+                sessions.remove_button(&session_id, button);
+            }
+        }
+        return Ok(json!({"ok": true}));
+    }
 
     {
         let mut sessions = lock_sessions(shared);
@@ -1834,6 +2601,16 @@ fn method_scroll(shared: &Shared, params: &Map<String, Value>) -> Result<Value, 
     }
     let delta_y = req_f64(params, "deltaY")?;
     let delta_x = opt_f64(params, "deltaX")?.unwrap_or(0.0);
+
+    if shared.backend == "wayland" {
+        let mut wayland = lock_wayland(shared)?;
+        let session = wayland.ensure_open()?;
+        if let (Some(x), Some(y)) = (x, y) {
+            session.pointer_move(x, y)?;
+        }
+        session.scroll(delta_x, delta_y)?;
+        return Ok(json!({"ok": true}));
+    }
 
     if let (Some(x), Some(y)) = (x, y) {
         let sessions = lock_sessions(shared);
@@ -1994,6 +2771,30 @@ fn method_type_text_inner(
     }
 
     let characters: Vec<char> = text.chars().collect();
+    if shared.backend == "wayland" {
+        if method == "clipboard" {
+            return Err(DriverError::UnsupportedCapability(
+                "type_text method 'clipboard' is not available on Wayland (clipboard portal integration is not implemented); use method 'auto' or 'keyboard'"
+                    .to_string(),
+            ));
+        }
+        for (index, character) in characters.iter().enumerate() {
+            {
+                let sessions = lock_sessions(shared);
+                shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+            }
+            let keysym = char_to_keysym_for_typing(*character);
+            let mut wayland = lock_wayland(shared)?;
+            let session = wayland.ensure_open()?;
+            session.keysym(keysym, true)?;
+            session.keysym(keysym, false)?;
+            drop(wayland);
+            if index + 1 < characters.len() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        return Ok(json!({"ok": true, "method": "keyboard", "usedClipboard": false}));
+    }
     let use_clipboard = {
         let x11 = lock_x11(shared);
         type_text_uses_clipboard(&x11, &characters, &method)
@@ -2182,6 +2983,97 @@ fn method_key(shared: &Shared, params: &Map<String, Value>) -> Result<Value, Dri
         )));
     }
 
+    if shared.backend == "wayland" {
+        let main_keysym = named_key_to_keysym(&key_name)
+            .ok_or_else(|| invalid_args(format!("unknown key name '{key_name}'")))?;
+        let main_name = canonical_key_name(main_keysym, &key_name);
+        let mut modifier_specs: Vec<(u32, String)> = Vec::new();
+        for modifier in &modifiers {
+            let keysym = named_key_to_keysym(modifier)
+                .ok_or_else(|| invalid_args(format!("unknown modifier name '{modifier}'")))?;
+            let name = canonical_key_name(keysym, modifier);
+            if !modifier_specs.iter().any(|(existing, _)| *existing == keysym) {
+                modifier_specs.push((keysym, name));
+            }
+        }
+        let mut sessions = lock_sessions(shared);
+        shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
+        let mut wayland = lock_wayland(shared)?;
+        let session = wayland.ensure_open()?;
+        match action.as_str() {
+            "tap" => {
+                let mut pressed_modifiers: Vec<(u32, String)> = Vec::new();
+                for (keysym, name) in &modifier_specs {
+                    let code = keysym_key_id(*keysym);
+                    if sessions.is_key_held(&session_id, code) {
+                        continue;
+                    }
+                    if let Err(error) = session.keysym(*keysym, true) {
+                        for (pressed_keysym, _) in pressed_modifiers.iter().rev() {
+                            let _ = session.keysym(*pressed_keysym, false);
+                        }
+                        return Err(error);
+                    }
+                    pressed_modifiers.push((*keysym, name.clone()));
+                }
+                let result = session
+                    .keysym(main_keysym, true)
+                    .and_then(|_| session.keysym(main_keysym, false))
+                    .and_then(|_| {
+                        for (keysym, _) in pressed_modifiers.iter().rev() {
+                            session.keysym(*keysym, false)?;
+                        }
+                        Ok(())
+                    });
+                if let Err(error) = result {
+                    let _ = session.keysym(main_keysym, false);
+                    for (keysym, _) in pressed_modifiers.iter().rev() {
+                        let _ = session.keysym(*keysym, false);
+                    }
+                    return Err(error);
+                }
+            }
+            "down" => {
+                let mut newly_pressed: Vec<(u8, u32, String)> = Vec::new();
+                for (keysym, name) in &modifier_specs {
+                    let code = keysym_key_id(*keysym);
+                    if !sessions.is_key_held(&session_id, code) {
+                        if let Err(error) = session.keysym(*keysym, true) {
+                            for (_, pressed_keysym, _) in newly_pressed.iter().rev() {
+                                let _ = session.keysym(*pressed_keysym, false);
+                                sessions.remove_key(&session_id, keysym_key_id(*pressed_keysym));
+                            }
+                            return Err(error);
+                        }
+                        newly_pressed.push((code, *keysym, name.clone()));
+                    }
+                    sessions.record_key_down(&session_id, code, name.clone(), Instant::now());
+                }
+                let main_code = keysym_key_id(main_keysym);
+                if !sessions.is_key_held(&session_id, main_code) {
+                    if let Err(error) = session.keysym(main_keysym, true) {
+                        for (_, pressed_keysym, _) in newly_pressed.iter().rev() {
+                            let _ = session.keysym(*pressed_keysym, false);
+                            sessions.remove_key(&session_id, keysym_key_id(*pressed_keysym));
+                        }
+                        return Err(error);
+                    }
+                }
+                sessions.record_key_down(&session_id, main_code, main_name, Instant::now());
+            }
+            "up" => {
+                session.keysym(main_keysym, false)?;
+                sessions.remove_key(&session_id, keysym_key_id(main_keysym));
+                for (keysym, _) in modifier_specs.iter().rev() {
+                    session.keysym(*keysym, false)?;
+                    sessions.remove_key(&session_id, keysym_key_id(*keysym));
+                }
+            }
+            _ => unreachable!(),
+        }
+        return Ok(json!({"ok": true}));
+    }
+
     let mut sessions = lock_sessions(shared);
     shared.ensure_lease(&sessions, &session_id, lease_token.as_deref())?;
     let mut x11 = lock_x11(shared);
@@ -2308,6 +3200,12 @@ fn method_key(shared: &Shared, params: &Map<String, Value>) -> Result<Value, Dri
 
 fn method_clipboard_get(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let _session_id = req_session(params)?;
+    if shared.backend == "wayland" {
+        return Err(DriverError::UnsupportedCapability(
+            "clipboard_get is not available on Wayland (clipboard portal integration is not implemented); read text through the app UI or file instead"
+                .to_string(),
+        ));
+    }
     let mut x11 = lock_x11(shared);
     let text = x11.clipboard_get();
     Ok(json!({"text": text}))
@@ -2316,6 +3214,12 @@ fn method_clipboard_get(shared: &Shared, params: &Map<String, Value>) -> Result<
 fn method_clipboard_set(shared: &Shared, params: &Map<String, Value>) -> Result<Value, DriverError> {
     let _session_id = req_session(params)?;
     let text = req_string(params, "text")?;
+    if shared.backend == "wayland" {
+        return Err(DriverError::UnsupportedCapability(
+            "clipboard_set is not available on Wayland (clipboard portal integration is not implemented); type text with desktop_type or write a file instead"
+                .to_string(),
+        ));
+    }
     let mut x11 = lock_x11(shared);
     let previous = x11.clipboard_set(&text)?;
     Ok(json!({"ok": true, "previousText": previous}))
@@ -2328,6 +3232,9 @@ fn method_clipboard_restore(
     let _session_id = req_session(params)?;
     let expected_current = req_string(params, "expectedCurrent")?;
     let restore_text = opt_string(params, "restoreText")?.unwrap_or_default();
+    if shared.backend == "wayland" {
+        return Ok(json!({"restored": false}));
+    }
     let mut x11 = lock_x11(shared);
     let restored = x11.clipboard_restore(&expected_current, &restore_text)?;
     Ok(json!({"restored": restored}))
@@ -2342,10 +3249,7 @@ fn method_release_input(shared: &Shared, params: &Map<String, Value>) -> Result<
             None => sessions.drain_all_input(),
         }
     };
-    let (released_keys, released_buttons) = {
-        let mut x11 = lock_x11(shared);
-        perform_releases(&mut x11, &releases)
-    };
+    let (released_keys, released_buttons) = release_backend_input(shared, &releases);
     Ok(json!({
         "releasedKeys": released_keys,
         "releasedButtons": released_buttons
@@ -2365,10 +3269,7 @@ fn method_lease_set(shared: &Shared, params: &Map<String, Value>) -> Result<Valu
         let mut sessions = lock_sessions(shared);
         sessions.set_lease(lease_token, owner_session, locked)
     };
-    let (released_keys, released_buttons) = {
-        let mut x11 = lock_x11(shared);
-        perform_releases(&mut x11, &releases)
-    };
+    let (released_keys, released_buttons) = release_backend_input(shared, &releases);
     Ok(json!({
         "ok": true,
         "releasedKeys": released_keys,
@@ -2383,10 +3284,7 @@ fn method_lease_revoke(shared: &Shared, params: &Map<String, Value>) -> Result<V
         let mut sessions = lock_sessions(shared);
         sessions.lease_revoke(reason)
     };
-    let (released_keys, released_buttons) = {
-        let mut x11 = lock_x11(shared);
-        perform_releases(&mut x11, &releases)
-    };
+    let (released_keys, released_buttons) = release_backend_input(shared, &releases);
     {
         let mut overlay = lock_overlay(shared);
         overlay.destroy_all();
@@ -2727,10 +3625,17 @@ fn method_session_cleanup(shared: &Shared, params: &Map<String, Value>) -> Resul
             vec![release]
         }
     };
-    let (released_keys, released_buttons) = {
-        let mut x11 = lock_x11(shared);
-        perform_releases(&mut x11, &releases)
-    };
+    let (released_keys, released_buttons) = release_backend_input(shared, &releases);
+    if shared.backend == "wayland" {
+        return Ok(json!({
+            "closedWindows": [],
+            "remainingWindows": [],
+            "releasedKeys": released_keys,
+            "releasedButtons": released_buttons,
+            "overlayActive": overlay_active,
+            "note": "Wayland session cleanup relies on the host session ledger and process groups/systemd slice; apps are reaped by the daemon, not by X11 WM_DELETE_WINDOW"
+        }));
+    }
 
     let matched = {
         let mut x11 = lock_x11(shared);
@@ -2780,6 +3685,9 @@ fn capture_screen_rgba(
     region: Option<Rect>,
     include_overlay: bool,
 ) -> Result<(u32, u32, Vec<u8>), DriverError> {
+    if shared.backend == "wayland" {
+        return wayland_screenshot_rgba(shared, window_id, region, include_overlay);
+    }
     if include_overlay {
         let mut x11 = lock_x11(shared);
         x11.capture_rgba(window_id, region)
@@ -3085,8 +3993,7 @@ impl BatchContext for RpcBatchContext<'_> {
         if releases.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let mut x11 = lock_x11(self.shared);
-        perform_releases(&mut x11, &releases)
+        release_backend_input(self.shared, &releases)
     }
 }
 
@@ -3203,7 +4110,7 @@ fn method_actions_batch(
             }
         }
     }
-    {
+    if shared.backend != "wayland" {
         let x11 = lock_x11(shared);
         preflight_batch_actions(&x11, &actions)?;
     }

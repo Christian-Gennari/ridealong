@@ -20,7 +20,7 @@ export const defaultDaemonPath = (repoRoot = ROOT) => path.join(repoRoot, "host"
 
 export const HOST_USAGE = `Usage: ridealong host <command>
 
-  install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput] [--presence minimal|full|off]
+  install [--port N] [--allow-host HOST] [--unsafe-no-systemd] [--uinput] [--presence minimal|full|off] [--backend auto|x11|wayland]
           Write ~/.config/ridealong/host.json and install the systemd user unit
   start [--foreground] [--port N] [--unsafe-no-systemd]
           Start the host daemon (systemd user service or foreground)
@@ -292,6 +292,7 @@ export const hostInstall = ({
       "--port": { name: "port" },
       "--allow-host": { name: "allowedHosts", repeat: true },
       "--presence": { name: "presence" },
+      "--backend": { name: "backend" },
     },
   });
   if (opts.help) {
@@ -307,12 +308,16 @@ export const hostInstall = ({
   const unsafeNoSystemd = opts.unsafeNoSystemd !== undefined ? Boolean(opts.unsafeNoSystemd) : Boolean(existing.unsafeNoSystemd);
   const uinput = opts.uinput !== undefined ? Boolean(opts.uinput) : Boolean(existing.uinputEnabled ?? existing.uinput);
   const token = typeof existing.token === "string" && existing.token ? existing.token : crypto.randomBytes(24).toString("hex");
+  const backend = opts.backend !== undefined ? String(opts.backend).trim().toLowerCase() : (existing.backend || "auto");
+  if (!["auto", "x11", "wayland"].includes(backend)) {
+    die(`--backend must be auto, x11 or wayland, not ${opts.backend}`);
+  }
   const config = {
     version: 1,
     port,
     bindHost: allowedHosts.length ? "0.0.0.0" : HOST_DEFAULTS.bindHost,
     allowHosts: allowedHosts,
-    backend: "auto",
+    backend,
     strictness: Object.values(STRICTNESS).includes(existing.strictness) ? existing.strictness : HOST_DEFAULTS.strictness,
     initialMode: HOST_DEFAULTS.initialMode,
     reclaim: {

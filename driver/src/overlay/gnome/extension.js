@@ -12,6 +12,7 @@ import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -48,7 +49,9 @@ function roundRect(cr, x, y, width, height, radius) {
     cr.closePath();
 }
 
-class AnnotationLayer extends St.DrawingArea {
+const AnnotationLayer = GObject.registerClass({
+    GTypeName: 'RideAlongAnnotationLayer',
+}, class AnnotationLayer extends St.DrawingArea {
     constructor() {
         super({
             reactive: false,
@@ -58,13 +61,17 @@ class AnnotationLayer extends St.DrawingArea {
         this._annotations = [];
         this._cursor = null;
         this._status = null;
+        this._presence = null;
+        this._visible = true;
         this.connect('repaint', () => this._draw());
     }
 
     setState(state) {
-        this._annotations = Array.isArray(state?.annotations) ? state.annotations : [];
-        this._cursor = state?.cursor ?? null;
-        this._status = state?.status ?? null;
+        this._visible = state?.visible !== false;
+        this._annotations = this._visible && Array.isArray(state?.annotations) ? state.annotations : [];
+        this._cursor = this._visible ? (state?.cursor ?? null) : null;
+        this._status = this._visible ? (state?.status ?? null) : null;
+        this._presence = this._visible ? (state?.presence ?? null) : null;
         this.queue_repaint();
     }
 
@@ -77,6 +84,11 @@ class AnnotationLayer extends St.DrawingArea {
         cr.setOperator(Cairo.Operator.CLEAR);
         cr.paint();
         cr.setOperator(Cairo.Operator.OVER);
+        if (!this._visible) {
+            cr.restore();
+            cr.$dispose?.();
+            return;
+        }
 
         for (const annotation of this._annotations) {
             this._drawAnnotation(cr, annotation, width, height);
@@ -97,11 +109,52 @@ class AnnotationLayer extends St.DrawingArea {
             cr.closePath();
             cr.fill();
         }
+        if (this._presence?.visible) {
+            this._drawPresence(cr, this._presence, width, height);
+        }
         if (this._status?.visible && this._status.text) {
             this._drawStatus(cr, this._status, width, height);
         }
         cr.restore();
         cr.$dispose?.();
+    }
+
+    _drawPresence(cr, presence, width, height) {
+        const alpha = Math.max(0.15, Math.min(1, Number(presence.opacity ?? 1)));
+        const ripple = presence.ripple;
+        if (ripple && Number.isFinite(Number(ripple.x)) && Number.isFinite(Number(ripple.y))) {
+            const progress = Math.max(0, Math.min(1, Number(ripple.progress) || 0));
+            const rx = Number(ripple.x);
+            const ry = Number(ripple.y);
+            const radius = 18 + progress * 64;
+            cr.setSourceRGBA(0.22, 0.74, 0.97, (1 - progress) * 0.55 * alpha);
+            cr.setLineWidth(3);
+            cr.arc(rx, ry, radius, 0, Math.PI * 2);
+            cr.stroke();
+            cr.setSourceRGBA(0.22, 0.74, 0.97, 0.22 * alpha);
+            cr.arc(rx, ry, 18, 0, Math.PI * 2);
+            cr.stroke();
+        }
+        const agent = String(presence.agent ?? 'Agent');
+        const label = String(presence.label ?? 'Working');
+        const caption = `${agent}: ${label}`;
+        cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
+        const fontSize = 15;
+        cr.setFontSize(fontSize);
+        const pillW = Math.min(width - 32, caption.length * fontSize * 0.68 + 24);
+        const pillH = fontSize + 18;
+        const x = (width - pillW) / 2;
+        const y = height - pillH - 66;
+        roundRect(cr, x, y, pillW, pillH, pillH / 2);
+        cr.setSourceRGBA(0.06, 0.09, 0.16, 0.92 * alpha);
+        cr.fillPreserve();
+        cr.setSourceRGBA(0.22, 0.74, 0.97, alpha);
+        cr.setLineWidth(2);
+        cr.stroke();
+        cr.setSourceRGBA(0.96, 0.97, 0.98, alpha);
+        cr.setFontSize(fontSize);
+        cr.moveTo(x + 12, y + 18);
+        cr.showText(caption.slice(0, 80));
     }
 
     _drawAnnotation(cr, annotation, width, height) {
@@ -199,7 +252,7 @@ class AnnotationLayer extends St.DrawingArea {
         cr.moveTo(x + 12, y + 18);
         cr.showText(caption.slice(0, 80));
     }
-}
+});
 
 export default class RideAlongOverlayExtension extends Extension {
     enable() {
@@ -209,7 +262,7 @@ export default class RideAlongOverlayExtension extends Extension {
         this._annotationLayer.set_size(global.stage.width, global.stage.height);
         Main.layoutManager.addTopChrome(this._annotationLayer, {
             affectsInputRegion: false,
-            trackFullscreen: true,
+            trackFullscreen: false,
         });
 
         this._bar = new St.BoxLayout({
@@ -222,7 +275,7 @@ export default class RideAlongOverlayExtension extends Extension {
         this._bar.add_child(this._makeButton('Stop', 'stop'));
         Main.layoutManager.addTopChrome(this._bar, {
             affectsInputRegion: true,
-            trackFullscreen: true,
+            trackFullscreen: false,
         });
         this._bar.hide();
 
@@ -325,21 +378,43 @@ export default class RideAlongOverlayExtension extends Extension {
         if (!state || typeof state !== 'object') return;
         this._state = {...this._state, ...state};
 
+        const visible = state.visible !== false;
         const annotations = Array.isArray(state.annotations)
             ? state.annotations
             : (state.annotationsBySession ? Object.values(state.annotationsBySession).flat() : this._state.annotations ?? []);
         this._annotationLayer.setState({
+            visible,
             annotations,
-            cursor: state.cursor ?? this._state.cursor ?? null,
-            status: state.status ?? this._state.status ?? null,
+            cursor: state.cursor !== undefined ? state.cursor : (this._state.cursor ?? null),
+            status: state.status !== undefined ? state.status : (this._state.status ?? null),
+            presence: state.presence !== undefined ? state.presence : (this._state.presence ?? null),
         });
 
-        const bar = state.bar ?? this._state.bar ?? {visible: false};
+        const bar = visible ? (state.bar !== undefined ? state.bar : (this._state.bar ?? {visible: false})) : {visible: false};
         if (bar.visible) {
             this._bar.show();
             this._positionBar(bar);
         } else {
             this._bar.hide();
+        }
+        this._writeAck(state, visible);
+    }
+
+    _writeAck(state, visible) {
+        const runtimeDir = GLib.get_user_runtime_dir();
+        if (!runtimeDir) return;
+        try {
+            const dirPath = GLib.build_filenamev([runtimeDir, 'ridealong']);
+            GLib.mkdir_with_parents(dirPath, 0o700);
+            const path = GLib.build_filenamev([dirPath, 'overlay-state-ack.json']);
+            const payload = JSON.stringify({
+                generation: Number(state.generation ?? 0),
+                captureHidden: state.captureHidden === true || !visible,
+                visible,
+            });
+            GLib.file_set_contents(path, new TextEncoder().encode(payload));
+        } catch (_error) {
+            // A missing ack only disables the capture-sync fast path.
         }
     }
 

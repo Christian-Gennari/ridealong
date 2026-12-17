@@ -752,6 +752,119 @@ impl PortalSession {
         })
     }
 
+    pub fn notify_pointer_motion(&self, dx: f64, dy: f64) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyPointerMotion",
+                &(&self.session_handle, &options, dx, dy),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_pointer_motion_absolute(
+        &self,
+        stream: u32,
+        x: f64,
+        y: f64,
+    ) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyPointerMotionAbsolute",
+                &(&self.session_handle, &options, stream, x, y),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_pointer_button(&self, button: i32, state: u32) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyPointerButton",
+                &(&self.session_handle, &options, button, state),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_pointer_axis(
+        &self,
+        dx: f64,
+        dy: f64,
+        finish: bool,
+    ) -> Result<(), PortalError> {
+        let mut options: HashMap<String, Value> = HashMap::new();
+        options.insert("finish".to_string(), Value::from(finish));
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyPointerAxis",
+                &(&self.session_handle, &options, dx, dy),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_pointer_axis_discrete(
+        &self,
+        axis: u32,
+        steps: i32,
+    ) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyPointerAxisDiscrete",
+                &(&self.session_handle, &options, axis, steps),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_keyboard_keysym(&self, keysym: i32, state: u32) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyKeyboardKeysym",
+                &(&self.session_handle, &options, keysym, state),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
+    pub fn notify_keyboard_keycode(&self, keycode: i32, state: u32) -> Result<(), PortalError> {
+        let options: HashMap<String, Value> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP_IFACE),
+                "NotifyKeyboardKeycode",
+                &(&self.session_handle, &options, keycode, state),
+            )
+            .map_err(map_zbus_error)?;
+        Ok(())
+    }
+
     pub fn close(&mut self) {
         if self.closed {
             return;

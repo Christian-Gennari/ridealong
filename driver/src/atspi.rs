@@ -29,6 +29,7 @@ pub struct AtspiNode {
     pub actions: Vec<String>,
     pub states: Vec<String>,
     pub text: Option<String>,
+    pub pid: Option<u32>,
 }
 
 fn connect_accessibility_bus() -> Option<Connection> {
@@ -381,6 +382,7 @@ fn visit_node(
     max_depth: u32,
     budget: &mut usize,
     parent: Option<usize>,
+    pid: Option<u32>,
     nodes: &mut Vec<AtspiNode>,
 ) {
     if *budget == 0 || depth > max_depth || path.is_empty() || path == ATSPI_NULL_PATH {
@@ -407,6 +409,7 @@ fn visit_node(
         actions,
         states,
         text,
+        pid,
     });
 
     if depth >= max_depth {
@@ -432,6 +435,7 @@ fn visit_node(
             max_depth,
             budget,
             Some(index),
+            pid,
             nodes,
         );
     }
@@ -446,6 +450,16 @@ pub fn capture_tree(max_depth: u32, max_nodes: usize) -> Option<Vec<AtspiNode>> 
         if budget == 0 {
             break;
         }
+        let pid = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &(destination.as_str(),),
+            )
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<u32>().ok());
         visit_node(
             &conn,
             &destination,
@@ -454,6 +468,7 @@ pub fn capture_tree(max_depth: u32, max_nodes: usize) -> Option<Vec<AtspiNode>> 
             max_depth,
             &mut budget,
             None,
+            pid,
             &mut nodes,
         );
     }
