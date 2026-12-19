@@ -131,6 +131,10 @@ uppercase. Field labels and panel body text are 13px; status text is 13px/15px. 
   from the edges, padded 16px 20px, with a 52px orb, a 22px/600 `-.02em` title, a 14px
   reason and a 12.5px quiet sub; its primary Hand back is a 40px, 15px pill. The flood
   colour wash stays behind it.
+- **Bottom controls (steer, takeover, captions):** they never sit side by side below 900px:
+  the takeover pill and live captions rise above the steer capsule. On phones the steer
+  capsule spans the full width with a 16px input (no iOS focus zoom), and in portrait the
+  remote screen is pinned to the top so the free space below it holds these controls.
 - **Inputs:** 36px, radius `--r-item`, `--tray` fill, `--hairline`; focus ring
   `0 0 0 3px var(--accent-soft)` plus `0 0 0 1px var(--accent)`. Inside a settings group
   the rule field and clipboard are borderless rows instead.
