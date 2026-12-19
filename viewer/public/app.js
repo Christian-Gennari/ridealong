@@ -47,6 +47,8 @@ let lastTap = null;
 let tapTrack = null;
 const PORTRAIT_PHONE = window.matchMedia("(max-width: 700px) and (orientation: portrait)");
 const portraitPhone = () => PORTRAIT_PHONE.matches;
+// Keep in step with the matching media query in style.css.
+const PIN_TOP = window.matchMedia("(max-width: 900px) and (orientation: portrait)");
 const controlModeActive = () => view?.mode === "control";
 const screenFitMode = () => (
   portraitPhone() ? normalizeScreenFit(settings.screenFit) : SCREEN_FIT_WIDTH
@@ -81,7 +83,8 @@ const updateFitToggle = (mode) => {
 const resetCanvasLayout = () => {
   const canvas = screenCanvas();
   if (!canvas) return;
-  canvas.style.margin = "auto";
+  // In portrait the screen sits at the top, so the free space below it holds the controls.
+  canvas.style.margin = PIN_TOP.matches ? "0 auto" : "auto";
   canvas.style.flex = "";
   canvas.style.transform = "";
 };
